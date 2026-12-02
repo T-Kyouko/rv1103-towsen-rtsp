@@ -1,1 +1,96 @@
-# rv1103-towsen-rtsp
+# RV1103 Towsen IP Camera — Local RTSP Access
+
+Get local RTSP video streams from the **7MOOBOX BCR2 V10 / Towsen IP camera**
+(Rockchip RV1103B, Cortex-A7) without requiring the vendor cloud app or paid
+subscription.
+
+This camera pushes users toward a mobile-app-only setup and a paid cloud
+service, but the local RTSP server (`/moobox/mortsp`) already exists in the
+firmware — it just isn't started by default. This project documents how to
+unlock it.
+
+## What Works
+
+| Feature | Status |
+|---------|--------|
+| Root shell via telnet (ports 23, 2323) | ✅ |
+| RTSP main stream (HEVC/H.265, 2560×1440) | ✅ `rtsp://<ip>:8554/stream0:0` |
+| RTSP sub stream (AVC/H.264, 640×360) | ✅ `rtsp://<ip>:8554/stream0:1` |
+| Persistent across reboots | ✅ via SD card `test_shell/` scripts |
+| AI object detection | ❌ RKNN models missing/corrupt |
+
+## Prerequisites
+
+- SPI flash programmer (e.g., CH341A) — only needed for initial firmware dump
+- SD card (FAT32/exFAT)
+- VLC Media Player or any RTSP client
+- Telnet client
+
+## Quick Start
+
+1. Flash the SD card with the scripts from `persistent-access/`
+2. Insert SD card into camera, power on
+3. Wait ~30 seconds for boot
+4. Connect: `telnet <camera-ip> 23`
+5. Open VLC: `rtsp://<camera-ip>:8554/stream0:1`
+
+## What's in this repo
+
+```
+firmware-extraction/   # How to dump and extract the SPI flash (EROFS rootfs)
+persistent-access/     # SD card scripts for telnet + RTSP (redacted offsets)
+rtsp/                  # Simple HTML viewer for the RTSP streams
+findings/              # Notes on AI features and other discoveries
+```
+
+## How it works
+
+The camera's init system runs `/usr/bin/check_test_shell.sh` at boot, which
+mounts the SD card and executes all `*.sh` scripts in
+`/mnt/sdcard/test_shell/`. This gives us root execution without modifying the
+firmware.
+
+The `persistent-access/00_pwn_camera.sh` script:
+
+1. Mounts `/dev/pts` (required for telnetd to allocate terminals)
+2. Creates a fake `/bin/app_media` process (keeps `app_watchdog` happy)
+3. Starts telnetd on ports 23 and 2323 with watchdog restart loops
+4. Starts `app_media` (video encoder) and `mortsp` (RTSP server)
+
+**Important:** The reboot-prevention memory offsets are **not** in the public
+script. They vary by firmware version. See `persistent-access/find-offsets.sh`
+for how to find your own.
+
+## RTSP Stream URLs
+
+```
+rtsp://<camera-ip>:8554/stream0:0   # Main stream, HEVC 2560×1440
+rtsp://<camera-ip>:8554/stream0:1   # Sub stream, AVC 640×360
+```
+
+## AI Features
+
+The camera is marketed with AI capabilities, but the RKNN model files required
+for Rockchip NPU inference are missing or corrupt on this firmware. Object
+detection (`ROCKIVA`) fails to initialize. Only basic IVS motion detection
+works. See `findings/ai-features.md` for details.
+
+## ⚠️ What's NOT in this repo
+
+- Root password hash
+- Exact memory offsets for reboot prevention
+- Cracked credentials
+
+These are intentionally omitted to prevent abuse against other devices. See
+`persistent-access/find-offsets.sh` if you want to find your own offsets.
+
+## License
+
+MIT — see LICENSE file. This research was performed on personally owned
+hardware for educational purposes. Use at your own risk.
+
+## Credits
+
+Reverse engineering performed on personally owned 7MOOBOX BCR2 V10 hardware.
+Firmware dumped via CH341A + flashrom. Analysis performed with objdump,
+readelf, strings, and Python capstone.

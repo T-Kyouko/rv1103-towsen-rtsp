@@ -1,0 +1,27 @@
+# Git ignore for rv1103-towsen-rtsp
+
+# Binaries and firmware dumps
+*.bin
+*.img
+*.gz
+*.cpio
+*.erofs
+*.squashfs
+
+# Build artifacts
+*.o
+*.a
+*.so
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Editor
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Logs
+*.log
