@@ -51,20 +51,20 @@ mounts the SD card and executes all `*.sh` scripts in
 This gives us root execution without modifying the firmware.
 
 The scripts run alphabetically. The main entry point is
-`persistent-access/08_persistent_listener.sh`, which:
+`persistent-access/01_persistent_listener.sh`, which:
 
-1. Waits for network (`00_wait_net.sh`)
+1. Waits for network IP (`01_persistent_listener.sh` — wait logic inlined)
 2. Mounts `/dev/pts` (required for telnetd to allocate terminals)
-3. Applies memory patches to suppress reboot (`03_mempatch.sh`)
+3. Applies memory patches to suppress reboot (`mempatch.sh`)
 4. Creates a fake `/bin/app_media` process so `app_watchdog` doesn't kill
-   `app_boot` (`04_watchdog_neutralize.sh`)
-5. Starts telnetd on port 23 with multiple fallback approaches (`05_telnetd.sh`)
+   `app_boot` (`watchdog_neutralize.sh`)
+5. Starts telnetd on port 23 with multiple fallback approaches (`telnetd.sh`)
 6. Starts a netcat listener on port 2323
-7. Starts `mortsp` RTSP server on port 8554 (`06_rtsp.sh`)
+7. Starts `mortsp` RTSP server on port 8554 (`rtsp.sh`)
 8. Starts a persistent background loop that restarts anything that dies
-   (`07_persistent_loop.sh`)
+   (`persistent_loop.sh`)
 
-**Important:** The reboot-prevention memory offsets in `03_mempatch.sh` are
+**Important:** The reboot-prevention memory offsets in `mempatch.sh` are
 included for this specific RV1103B firmware. They may differ on other
 firmware versions — use `readelf`, `strings`, and `objdump` on your own
 `app_boot` binary to find your own if needed.

@@ -13,7 +13,7 @@ log "=== 07_persistent_loop.sh STARTED ==="
         # --- Keep telnetd listening on port 23 ---
         if ! netstat -tuln 2>/dev/null | grep -q ':23 '; then
             log "telnetd not on port 23, restarting..."
-            /tmp/sdcard/test_shell/05_telnetd.sh &
+            /tmp/sdcard/test_shell/telnetd.sh &
         fi
 
         # --- If app_boot restarted, re-apply mempatches ---
@@ -21,7 +21,7 @@ log "=== 07_persistent_loop.sh STARTED ==="
         if [ -n "$APP_BOOT_PID" ]; then
             # Check if suppression flag is still set by reading /proc/PID/mem
             # Simple approach: just re-apply periodically to be safe
-            /tmp/sdcard/test_shell/03_mempatch.sh &
+            /tmp/sdcard/test_shell/mempatch.sh &
         fi
 
         # --- Keep fake_app_media running (prevents watchdog from killing app_boot) ---
@@ -34,7 +34,7 @@ log "=== 07_persistent_loop.sh STARTED ==="
         if ! netstat -tuln 2>/dev/null | grep -q ':8554 '; then
             if ! ps 2>/dev/null | grep -q '[m]ortsp'; then
                 log "mortsp not running, restarting..."
-                /tmp/sdcard/test_shell/06_rtsp.sh &
+                /tmp/sdcard/test_shell/rtsp.sh &
             fi
         fi
 

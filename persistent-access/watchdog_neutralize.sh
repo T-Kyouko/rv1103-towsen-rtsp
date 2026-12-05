@@ -1,7 +1,7 @@
 #!/bin/sh
 # Neutralize app_watchdog so it doesn't kill app_boot
-# Strategy: app_watchdog checks ps for /bin/app_media. If missing, it killall app_boot.
-# We create a fake /bin/app_media process so watchdog_core() sees it as running (flagB=1) and returns 0.
+# app_watchdog checks ps for "/bin/app_media" every 6s. If missing, killall app_boot.
+# We create a fake /bin/app_media process so watchdog_core() sees it as running.
 # Logs to SD card
 
 . /tmp/sdcard/test_shell/common.sh
@@ -40,6 +40,7 @@ else
 fi
 
 # Also create /mnt/app_fast/app_media which watchdog also checks
+rm -f /mnt/app_fast/app_media 2>/dev/null
 mkdir -p /mnt/app_fast 2>/dev/null
 ln -sf /tmp/fake_app_media.sh /mnt/app_fast/app_media 2>/dev/null
 if [ -L /mnt/app_fast/app_media ]; then
