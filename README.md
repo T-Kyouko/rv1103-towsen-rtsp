@@ -38,7 +38,7 @@ unlock it.
 
 ```
 firmware-extraction/   # How to dump and extract the SPI flash (EROFS rootfs)
-persistent-access/     # SD card scripts for telnet + RTSP (redacted offsets)
+persistent-access/     # SD card scripts for telnet + RTSP
 rtsp/                  # Simple HTML viewer for the RTSP streams
 findings/              # Notes on AI features and other discoveries
 ```
@@ -47,19 +47,27 @@ findings/              # Notes on AI features and other discoveries
 
 The camera's init system runs `/usr/bin/check_test_shell.sh` at boot, which
 mounts the SD card and executes all `*.sh` scripts in
-`/mnt/sdcard/test_shell/`. This gives us root execution without modifying the
-firmware.
+`/mnt/sdcard/test_shell/` (on this camera it mounts at `/tmp/sdcard/`).
+This gives us root execution without modifying the firmware.
 
-The `persistent-access/00_pwn_camera.sh` script:
+The scripts run alphabetically. The main entry point is
+`persistent-access/08_persistent_listener.sh`, which:
 
-1. Mounts `/dev/pts` (required for telnetd to allocate terminals)
-2. Creates a fake `/bin/app_media` process (keeps `app_watchdog` happy)
-3. Starts telnetd on ports 23 and 2323 with watchdog restart loops
-4. Starts `app_media` (video encoder) and `mortsp` (RTSP server)
+1. Waits for network (`00_wait_net.sh`)
+2. Mounts `/dev/pts` (required for telnetd to allocate terminals)
+3. Applies memory patches to suppress reboot (`03_mempatch.sh`)
+4. Creates a fake `/bin/app_media` process so `app_watchdog` doesn't kill
+   `app_boot` (`04_watchdog_neutralize.sh`)
+5. Starts telnetd on port 23 with multiple fallback approaches (`05_telnetd.sh`)
+6. Starts a netcat listener on port 2323
+7. Starts `mortsp` RTSP server on port 8554 (`06_rtsp.sh`)
+8. Starts a persistent background loop that restarts anything that dies
+   (`07_persistent_loop.sh`)
 
-**Important:** The reboot-prevention memory offsets are **not** in the public
-script. They vary by firmware version. See `persistent-access/find-offsets.sh`
-for how to find your own.
+**Important:** The reboot-prevention memory offsets in `03_mempatch.sh` are
+included for this specific RV1103B firmware. They may differ on other
+firmware versions — use `readelf`, `strings`, and `objdump` on your own
+`app_boot` binary to find your own if needed.
 
 ## RTSP Stream URLs
 
@@ -78,11 +86,9 @@ works. See `findings/ai-features.md` for details.
 ## ⚠️ What's NOT in this repo
 
 - Root password hash
-- Exact memory offsets for reboot prevention
 - Cracked credentials
 
-These are intentionally omitted to prevent abuse against other devices. See
-`persistent-access/find-offsets.sh` if you want to find your own offsets.
+These are intentionally omitted to prevent abuse against other devices.
 
 ## License
 
