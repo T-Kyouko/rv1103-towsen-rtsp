@@ -1,5 +1,13 @@
 # Persistent Access Scripts
 
+> **Legacy method — superseded.** These SD-card scripts hack the *stock*
+> firmware at boot (memory-patching `app_boot`, a fake `app_media` for the
+> watchdog, stock `mortsp`). They are kept for reference and for trying
+> things without flashing. The supported path is now the **modified
+> firmware** (see the repo-root README): install it via the stock OTA
+> updater with `BC7telnet.bin` on the SD card, or flash `fw_telnet.bin`
+> with a CH341A. The modified firmware needs none of this.
+
 SD card scripts that run at boot via `/usr/bin/check_test_shell.sh`. The camera's
 init system mounts the SD card and executes all `*.sh` scripts in
 `/mnt/sdcard/test_shell/` (note: on this camera it mounts at `/tmp/sdcard/`,

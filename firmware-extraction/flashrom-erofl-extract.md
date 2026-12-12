@@ -60,8 +60,8 @@ Offset       Size        Description
 0x1F0000     0x80000     Config (all zeros)
 0x270000     0x300000    Boot / kernel
 0x570000     0x500000    Rootfs / initramfs
-0xA70000     0x380000    Userdata (squashfs)
-0xDF0000     0x200000    Model / OEM
+0xA70000     0x390000    Userdata (squashfs) — mtd9, mounted at /moobox
+0xE00000     0x200000    Model / OEM — mtd10
 ```
 
 ## Tools Used

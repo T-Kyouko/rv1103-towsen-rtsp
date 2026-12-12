@@ -1,87 +1,264 @@
 # RV1103 Towsen IP Camera — Local RTSP Access
 
-Get local RTSP video streams from the **7MOOBOX BCR2 V10 / Towsen IP camera**
-(Rockchip RV1103B, Cortex-A7) without requiring the vendor cloud app or paid
-subscription.
+Remove the vendor cloud dependency from the **7MOOBOX BCR2 V10 / Towsen IP
+camera** (Rockchip RV1103B, Cortex-A7) and run it fully locally: root telnet
+shell, local RTSP streams with audio, and none of the vendor `app_*`
+control binaries.
 
-This camera pushes users toward a mobile-app-only setup and a paid cloud
-service, but the local RTSP server (`/moobox/mortsp`) already exists in the
-firmware — it just isn't started by default. This project documents how to
-unlock it.
+The stock firmware eventually boots its own stack (`app_boot`,
+`app_watchdog`, `mortsp`, …) which phones home to a paid cloud service. The
+**modified firmware** in this repo replaces that stack:
+
+- a tiny freestanding daemon (`mcu_heart`) emulates the heartbeat the
+  camera's WiFi-module MCU needs, so the board is not watchdog-reset,
+- WiFi association + DHCP are driven through the MCU the same way stock
+  firmware does (credentials are read from the camera's param partition at
+  runtime — never baked into the firmware),
+- our own RTSP server (`rtspd`) takes over the video feed that the stock
+  `mortsp` used to serve, fed by `app_media` acting purely as the
+  sensor/ISP/encode engine (it contains no reboot/watchdog logic of its
+  own — audited).
+
+You can install it **without opening the camera**, using the stock OTA
+updater over the SD card (next section), or by flashing the full image with
+a CH341A programmer.
 
 ## What Works
 
 | Feature | Status |
 |---------|--------|
-| Root shell via telnet (ports 23, 2323) | ✅ |
-| RTSP main stream (HEVC/H.265, 2560×1440) | ✅ `rtsp://<ip>:8554/stream0:0` |
-| RTSP sub stream (AVC/H.264, 640×360) | ✅ `rtsp://<ip>:8554/stream0:1` |
-| Persistent across reboots | ✅ via SD card `test_shell/` scripts |
-| AI object detection | ❌ RKNN models missing/corrupt |
+| Root shell via telnet (port 23) | ✅ |
+| RTSP main stream (HEVC/H.265, 2560×1440 + audio) | ✅ `rtsp://<ip>:8554/chn0` |
+| RTSP sub stream (AVC/H.264, 640×360 + audio) | ✅ `rtsp://<ip>:8554/chn1` |
+| Persistent across reboots | ✅ modified rootfs in SPI flash |
+| No vendor cloud / `app_*` control binaries | ✅ removed (see below) |
+| AI person detection boxes | ✅ working, drawn by `app_media` (see [AI findings](findings/ai-features.md)) |
 
-## Prerequisites
+## Installing via the stock OTA updater (no programmer needed)
 
-- SPI flash programmer (e.g., CH341A) — only needed for initial firmware dump
-- SD card (FAT32/exFAT)
-- VLC Media Player or any RTSP client
-- Telnet client
+The stock firmware's SD-card OTA path accepts our custom package as-is. The
+updater (`ota` → `app_boot`, plus the standalone `minota`) verifies packages
+with **CRC32 only — there is no signature check** — so a package built for
+this camera model flashes cleanly. Reverse-engineered format details are in
+`custom-firmware/make_ota.py` and summarised under
+[Building your own](#building-your-own) below.
 
-## Quick Start
+1. Format an SD card (FAT32 or exFAT).
+2. Create a folder named `upgrade` in the root of the card. Use an
+   **otherwise empty card** — the stock firmware also runs anything it finds
+   in `test_shell/`, so don't mix old helper scripts in.
+3. Copy **`BC7telnet.bin`** (in this repo, md5
+   `132dae110e283fccae31e8c731955c45`) into that folder — i.e. the file
+   must end up at `upgrade/BC7telnet.bin`. The file name must start with
+   `BC7` — that's what the stock boot script looks for. Verify the md5
+   after copying.
+4. Insert the card, then power the camera on (power-cycle, not just reboot
+   from the app — the card must be present at power-on). The stock script
+   scans `upgrade/` within the first seconds of boot, and looks for `BC7*`
+   there.
+5. Wait ~3 minutes max. The camera flashes the rootfs partition only (the
+   bootloader, kernel, and userdata are untouched) and reboots into the
+   modified firmware. During the flash the camera is unreachable; it comes
+   back as the custom firmware shortly after.
+6. Connect: `telnet <camera-ip> 23`, or open
+   `rtsp://<camera-ip>:8554/chn1` in VLC. (Measured on BCR2 V10: boot log
+   started and network was back at ~25–30 s after power-on; telnet and
+   RTSP were open then.)
 
-1. Flash the SD card with the scripts from `persistent-access/`
-2. Insert SD card into camera, power on
-3. Wait ~30 seconds for boot
-4. Connect: `telnet <camera-ip> 23`
-5. Open VLC: `rtsp://<camera-ip>:8554/stream0:1`
+**What you'll see on the card afterwards:** the `upgrade/` folder is empty
+(the stock script deletes the package after staging it), and the card root
+has `boot.log`, `heart.log`, `rtspd.log` and `dmesg.log` appended/rewritten
+every 10 s by the new firmware. `heart.log` showing `src=mtd5` (or
+`src=sdcard` if you added a `wifi.conf`) confirms WiFi came up. If telnet
+and RTSP never open, pull the card and read `boot.log`/`dmesg.log` — that
+is what they are for.
+
+**Before flashing, baseline-check the stock camera:** telnet (23) and
+RTSP (8554) should be closed; the vendor app works. After the OTA they
+should be open, and the vendor app will no longer work (its back-end
+services are gone) — that's expected.
+
+### WiFi credentials (provisioning after flashing)
+
+The modified firmware reads WiFi credentials at runtime — **none are baked
+into the image**. Resolution order:
+
+1. **`wifi.conf` on the SD card** — `ssid=<network>` / `psk=<password>`,
+   one per line, `#` comments and blank lines ok (see `wifi.conf.example`
+   in this repo). The file on the card root appears in the booted camera
+   at `/tmp/sdcard/wifi.conf`.
+2. **The camera's param partition** (`/dev/mtd5`, SSID @1025, PSK @1153) —
+   i.e. the credentials the camera already used with the stock firmware and
+   vendor app. On an already-provisioned camera, **no action needed**.
+
+`mcu_heart` tries the SD file first, then the param partition, and
+re-checks every 30 s until the network comes up — so you can drop a
+`wifi.conf` onto an already-running camera and it will connect without a
+reboot. `wifi.conf` wins over the partition, so a card lets you re-home a
+camera to a different network. Removing `wifi.conf` makes the camera fall
+back to the partition credentials on the next check.
+
+The vendor app cannot provision a camera running this firmware (it expects
+the stock firmware's services), so **this SD-card file is the way to change
+or recover WiFi credentials** — e.g. a camera that was paired by the Towsen
+app to a network you don't control, or stale credentials in the partition.
+
+How the stock chain works: `check_sd_ota.sh` finds the `BC7*` file →
+`iot heart 0` (disables the MCU watchdog for the duration of the flash) →
+`ota -f` stages it as `/tmp/soc_fw.bin` and sets `/tmp/enableota` →
+`check_minota.sh` runs `minota -f /tmp/soc_fw.bin`, which CRC-checks the
+package, inflates it chunk by chunk, writes `/dev/mtd8`, verifies, and
+reboots. The modified firmware keeps both watcher scripts in its `rcS`, so
+later updates can be applied the same way.
+
+> **Recovery:** the OTA package writes only the rootfs partition. If anything
+> goes wrong, reflash **your own** stock dump with a CH341A:
+> `flashrom -p ch341a_spi -c "XM25QH128D" -w firmware_backup.bin`.
+> Dump it first (`flashrom -p ch341a_spi -c "XM25QH128D" -r firmware_backup.bin`)
+> and keep it private: it contains the camera's WiFi credentials in the param
+> partition, so it is deliberately **not** included in this repository. The
+> full modified image can likewise be flashed directly:
+> `flashrom -p ch341a_spi -c "XM25QH128D" -w fw_telnet.bin` (built from your
+> stock dump with `custom-firmware/fw.py`; only the rootfs partition differs).
+
+## What changed in the modified firmware
+
+Only the rootfs (EROFS) partition differs from stock; everything else in the
+16 MiB image is byte-identical. Changes, in boot order (`rcS`):
+
+1. **Vendor control stack removed.** `app_boot`, `app_watchdog`, `mortsp`
+   and the other `app_*` binaries are never started. (The binaries still
+   sit in the userdata squashfs; they're simply not executed.)
+2. **`app_media` kept — as a pure media engine.** Rockchip's ISP/MPP stack
+   (rkaiq 3A, encoder) is statically linked inside `app_media` with no
+   standalone libraries on the device, so we keep running it, first thing
+   at boot, purely to produce encoded frames on a localhost feed
+   (TCP 5002 + UDP 5001). A full-binary audit found no reboot or watchdog
+   logic in it; all reset timers lived in `app_boot`.
+3. **Boots the hardware the stock way:** MTD/SPI-NOR modules → `mdev` →
+   mount `/moobox` (userdata) → SD/mmc modules → AIC8800 WiFi driver.
+4. **`mcu_heart` replaces `app_boot`.** A ~few-KB freestanding daemon
+   speaks the vendor MCU protocol over netlink (proto 30, pid 100):
+   the 1 Hz heartbeat (`0xb0`) plus status poll (`0x2d`) the external MCU
+   needs to not reset the board. It reads WiFi credentials at runtime
+   (SD-card `wifi.conf` first, falling back to `/dev/mtd5`) and issues the
+   MCU's connect command (`0x60`); the MCU associates and DHCPs internally,
+   then reports the lease (`EV_NET`), which `mcu_heart` applies
+   (address/route/DNS) and ACKs. Note the kernel has no
+   cfg80211/nl80211/wext, so `wpa_supplicant`/`iw` cannot drive this radio —
+   the driver's private ioctl path was tested and does **not** produce a
+   usable association; the MCU path above is the working one.
+5. **`rtspd` replaces `mortsp`.** Our own RTSP server reassembles
+   `app_media`'s chunk-framed feed (16-byte chunk header, magic `0x6868`;
+   25-byte frame header with channel/type/timestamp) and serves:
+   - `/chn0` — main channel, **HEVC** + G.711 audio
+   - `/chn1` — sub channel, **H.264 640×360** + audio
+
+   RTP goes out over UDP (or TCP-interleaved). Because the AIC8800 WiFi
+   drops UDP bursts, the server paces frames by RTP timestamp and paces
+   FU fragments (3 ms) — that took UDP delivery from ~30 % to near-lossless.
+6. **SD-card logging:** when a card is automounted, boot state, heartbeat
+   log, rtspd log and `dmesg` are mirrored to it every 10 s, so a failed
+   boot can be diagnosed by pulling the card (no UART needed).
+7. **Stock OTA watchers kept** (`check_sd_ota.sh`, `check_minota.sh`) so the
+   camera stays updatable via SD card. `mcu_heart` is never killed during
+   an update, so the heartbeat continues through the flash.
+8. **Root telnet shell on port 23** (`telnetd -l /bin/sh`).
+
+## RTSP Stream URLs (modified firmware)
+
+```
+rtsp://<camera-ip>:8554/chn0   # Main stream, HEVC 2560×1440 + audio
+rtsp://<camera-ip>:8554/chn1   # Sub stream, AVC 640×360 + audio
+```
+
+(With the legacy SD-script method below, stock `mortsp` serves the same
+cameras as `stream0:0` / `stream0:1`.)
+
+## AI Features
+
+Person-detection bounding boxes (the blue rectangle that follows people in
+frame) **do work** on the modified firmware — on *both* streams — even
+though no RKNN model files exist anywhere on the device: the models are
+embedded inside `app_media`. Our earlier conclusion that AI was broken
+because model files were "missing/corrupt" was wrong. Details:
+[`findings/ai-features.md`](findings/ai-features.md).
+
+## Legacy method: SD-card test_shell scripts (no flash modification)
+
+`persistent-access/` contains the original approach: SD-card scripts run at
+boot by the stock `/usr/bin/check_test_shell.sh` on the *unmodified*
+firmware. It starts stock `mortsp`, gains telnet via memory patches to
+`app_boot` and a fake `app_media` process for the watchdog. It's kept for
+reference and for trying things without flashing, but it fights the stock
+stack (respawning loops, reboot suppression patches); **the modified
+firmware above is the supported path.**
+
+## Firmware extraction
+
+How the SPI flash was dumped and the EROFS rootfs extracted:
+[`firmware-extraction/flashrom-erofl-extract.md`](firmware-extraction/flashrom-erofl-extract.md).
+
+## Building your own
+
+Sources for everything that differs from stock live in `custom-firmware/`:
+
+| File | What |
+|------|------|
+| `rcS` | Replacement init (install as `/etc/init.d/rcS` in the EROFS rootfs) |
+| `mcu_heart.c` | Freestanding (no libc) heartbeat + WiFi bring-up daemon |
+| `rtspd.c` | RTSP server (musl static build) |
+| `fw.py` | Inspect/repack the 16 MiB image (FIT patching, self-verifying) |
+| `make_ota.py` | Pack an OTA update file (`BC7*.bin`) from a full firmware image |
+
+Toolchains used: `arm-linux-gnu-gcc` for the freestanding daemon (note:
+`-fno-builtin` is required or GCC turns hand-written string functions into
+infinite self-calls) and an `arm-linux-musleabihf` musl cross-compiler for
+`rtspd`. Building the EROFS needs `mkfs.erofs` (erofs-utils).
+
+```bash
+# 1. Build the daemons (paths per your toolchain install)
+mcu_heart: arm-linux-gnu-gcc -static -nostdlib -Os -fno-builtin \
+             -fno-stack-protector -o mcu_heart mcu_heart.c -lgcc
+rtspd:     arm-linux-musleabihf-gcc -static -O2 -Wall -pthread -o rtspd rtspd.c
+
+# 2. Install into the extracted stock EROFS tree, replace etc/init.d/rcS,
+#    then rebuild + repack the full image:
+mkfs.erofs -b 4096 -T 0 -U 00000000-0000-0000-0000-000000000000 -x-1 \
+  rootfs_telnet.erofs erofs_stock
+gzip -9 -n -c rootfs_telnet.erofs > rootfs_telnet.erofs.gz
+python3 fw.py repack --force --firmware firmware_backup.bin \
+  --ramdisk rootfs_telnet.erofs.gz -o fw_telnet.bin
+
+# 3. Pack the OTA update (rootfs-only is enough and safest):
+python3 make_ota.py --firmware fw_telnet.bin --hwver 0x80000 -o BC7telnet.bin
+```
+
+> ⚠️ The full `fw_telnet.bin` image inherits the base dump's param
+> partition — including any WiFi SSID/PSK provisioned on *that* camera.
+> Distribute **`BC7telnet.bin` only** (rootfs-only, credentials are read
+> from the target camera's own param partition at runtime).
+
+OTA package format, for reference: 64-byte header (payload size/CRC,
+HW version, SW version, entry count, header CRC over the first 60 bytes) →
+64-byte per-partition entries (name, sizes, data CRCs, chunk-table offset,
+MTD index, flash offset) → per-partition chunks of
+`{u32 uncompressed_len, u32 compressed_len}` + zlib stream, 1 MiB at a
+time. Gates: `HW_VER` must equal `0x80000` (this model's constant in
+`minota`), `SW_VER` must differ from stock `0x30404`. Entry names starting
+with `MCU` go to a separate MCU updater — don't use them.
 
 ## What's in this repo
 
 ```
-firmware-extraction/   # How to dump and extract the SPI flash (EROFS rootfs)
-persistent-access/     # SD card scripts for telnet + RTSP
+BC7telnet.bin          # OTA update package (installs the modified firmware)
+custom-firmware/       # rcS, mcu_heart.c, rtspd.c, fw.py, make_ota.py
+firmware-extraction/   # CH341A dump + EROFS extraction guide
+persistent-access/     # Legacy SD-card hack (superseded, kept for reference)
 rtsp/                  # Simple HTML viewer for the RTSP streams
-findings/              # Notes on AI features and other discoveries
+findings/              # AI features and other discoveries
+wifi.conf.example      # Template for SD-card WiFi provisioning
 ```
-
-## How it works
-
-The camera's init system runs `/usr/bin/check_test_shell.sh` at boot, which
-mounts the SD card and executes all `*.sh` scripts in
-`/mnt/sdcard/test_shell/` (on this camera it mounts at `/tmp/sdcard/`).
-This gives us root execution without modifying the firmware.
-
-The scripts run alphabetically. The main entry point is
-`persistent-access/01_persistent_listener.sh`, which:
-
-1. Waits for network IP (`01_persistent_listener.sh` — wait logic inlined)
-2. Mounts `/dev/pts` (required for telnetd to allocate terminals)
-3. Applies memory patches to suppress reboot (`mempatch.sh`)
-4. Creates a fake `/bin/app_media` process so `app_watchdog` doesn't kill
-   `app_boot` (`watchdog_neutralize.sh`)
-5. Starts telnetd on port 23 with multiple fallback approaches (`telnetd.sh`)
-6. Starts a netcat listener on port 2323
-7. Starts `mortsp` RTSP server on port 8554 (`rtsp.sh`)
-8. Starts a persistent background loop that restarts anything that dies
-   (`persistent_loop.sh`)
-
-**Important:** The reboot-prevention memory offsets in `mempatch.sh` are
-included for this specific RV1103B firmware. They may differ on other
-firmware versions — use `readelf`, `strings`, and `objdump` on your own
-`app_boot` binary to find your own if needed.
-
-## RTSP Stream URLs
-
-```
-rtsp://<camera-ip>:8554/stream0:0   # Main stream, HEVC 2560×1440
-rtsp://<camera-ip>:8554/stream0:1   # Sub stream, AVC 640×360
-```
-
-## AI Features
-
-The camera is marketed with AI capabilities, but the RKNN model files required
-for Rockchip NPU inference are missing or corrupt on this firmware. Object
-detection (`ROCKIVA`) fails to initialize. Only basic IVS motion detection
-works. See `findings/ai-features.md` for details.
 
 ## ⚠️ What's NOT in this repo
 
@@ -98,5 +275,5 @@ hardware for educational purposes. Use at your own risk.
 ## Credits
 
 Reverse engineering performed on personally owned 7MOOBOX BCR2 V10 hardware.
-Firmware dumped via CH341A + flashrom. Analysis performed with objdump,
-readelf, strings, and Python capstone.
+Firmware dumped via CH341A + flashrom. Analysis with Ghidra (headless),
+objdump, readelf, strings, Python, and live on-device probing over telnet.

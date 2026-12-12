@@ -25,3 +25,5 @@ Thumbs.db
 
 # Logs
 *.log
+# OTA package shipped in repo
+!BC7telnet.bin

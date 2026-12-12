@@ -1,0 +1,4 @@
+# Copy to the root of the SD card as "wifi.conf".
+# Lines are key=value, case-insensitive keys, '#' comments allowed.
+ssid=YourNetworkName
+psk=YourPassword

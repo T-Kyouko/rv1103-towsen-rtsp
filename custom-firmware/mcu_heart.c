@@ -1,0 +1,533 @@
+/*
+ * mcu_heart - emulate app_boot's MCU heartbeat so the vendor MCU (in the
+ * AIC8800 WiFi module) does not watchdog-reset the camera, without running
+ * any app_* binary.
+ *
+ * Reverse engineered from app_boot (FUN_0003caf8 mo_mcu_init,
+ * FUN_0003ca64 thread_mcu_heart, FUN_000d1504 mo_oslink_cmd_send,
+ * FUN_000d18d8 netlink send):
+ *
+ *   socket(AF_NETLINK=16, SOCK_RAW=3, proto=30), bind nl_pid=100
+ *   frame = nlmsghdr{len, type=0, flags=0, seq=0, pid=100}
+ *         + inner[0]=0x68, inner[1..2]=len16(payload+5), inner[3]=cmd,
+ *           inner[4]=0, inner[5..]=payload
+ *   sendto(fd, frame, nlmsg_len, 0, sockaddr_nl{family=16,pid=0,groups=0}, 12)
+ *   nlmsg_len = 48 if payload+5 < 0x20 else 16+payload+5
+ *
+ * Init (app_boot order): set_if_up iot0/lo, bind, cmd 0x25, 0x23,
+ * 0x3d{b0..} SetBatLed, 0xb0, 0x20 GetVersion, 0x21 GetStatus.
+ * Heart thread: sleep 1; loop { send 0xb0; every 5th also send 0x2d
+ * (GetData poll, MCU replies event 0x22); sleep 1 }.
+ *
+ * We additionally drain MCU events and apply net-info events
+ * (0x51: ip/mask/gw/dns @+5, 0x54: +dns2 @+21) to iot0 via ifconfig/route,
+ * which is what app_boot did with ioctls. WiFi disconnect ACK (0x61)
+ * is merely logged - we never reboot.
+ *
+ * Built freestanding: arm-linux-gnu-gcc -static -nostdlib -Os
+ */
+
+#define NR_read        3
+#define NR_write       4
+#define NR_open        5
+#define NR_close       6
+#define NR_lseek      19
+#define NR_fork        2                 /* ARM __NR_fork (57 is x86!) */
+#define NR_execve     11
+#define NR_ioctl      54
+#define NR_poll      168
+#define NR_nanosleep 162
+#define NR_socket    281
+#define NR_bind      282
+#define NR_sendto    290
+#define NR_recvfrom  291
+#define NR_exit_group 248
+
+#define AF_NETLINK 16
+#define AF_INET    2
+#define SOCK_RAW   3
+#define SOCK_DGRAM 2
+#define NL_PROTO   30
+#define NL_PID     100
+
+#define SIOCGIFFLAGS 0x8913
+#define SIOCSIFFLAGS 0x8914
+#define IFF_UP       0x1
+
+typedef unsigned long size_t;
+
+static long sys3(long nr, long a, long b, long c)
+{
+    register long r0 __asm__("r0") = a;
+    register long r1 __asm__("r1") = b;
+    register long r2 __asm__("r2") = c;
+    register long r7 __asm__("r7") = nr;
+    __asm__ volatile("svc 0" : "+r"(r0) : "r"(r1), "r"(r2), "r"(r7) : "memory", "cc");
+    return r0;
+}
+
+static long sys4(long nr, long a, long b, long c, long d)
+{
+    register long r0 __asm__("r0") = a;
+    register long r1 __asm__("r1") = b;
+    register long r2 __asm__("r2") = c;
+    register long r3 __asm__("r3") = d;
+    register long r7 __asm__("r7") = nr;
+    __asm__ volatile("svc 0" : "+r"(r0) : "r"(r1), "r"(r2), "r"(r3), "r"(r7) : "memory", "cc");
+    return r0;
+}
+
+static long sys5(long nr, long a, long b, long c, long d, long e)
+{
+    register long r0 __asm__("r0") = a;
+    register long r1 __asm__("r1") = b;
+    register long r2 __asm__("r2") = c;
+    register long r3 __asm__("r3") = d;
+    register long r4 __asm__("r4") = e;
+    register long r7 __asm__("r7") = nr;
+    __asm__ volatile("svc 0" : "+r"(r0) : "r"(r1), "r"(r2), "r"(r3), "r"(r4), "r"(r7) : "memory", "cc");
+    return r0;
+}
+
+static long sys6(long nr, long a, long b, long c, long d, long e, long f)
+{
+    register long r0 __asm__("r0") = a;
+    register long r1 __asm__("r1") = b;
+    register long r2 __asm__("r2") = c;
+    register long r3 __asm__("r3") = d;
+    register long r4 __asm__("r4") = e;
+    register long r5 __asm__("r5") = f;
+    register long r7 __asm__("r7") = nr;
+    __asm__ volatile("svc 0" : "+r"(r0) : "r"(r1), "r"(r2), "r"(r3), "r"(r4), "r"(r5), "r"(r7) : "memory", "cc");
+    return r0;
+}
+
+void *memset(void *d, int c, size_t n)
+{
+    unsigned char *p = d;
+    while (n--) *p++ = (unsigned char)c;
+    return d;
+}
+
+void *memcpy(void *d, const void *s, size_t n)
+{
+    unsigned char *p = d;
+    const unsigned char *q = s;
+    while (n--) *p++ = *q++;
+    return d;
+}
+
+size_t strlen(const char *s) { size_t n = 0; while (s[n]) n++; return n; }
+
+/* libgcc division-by-zero trap lands here (linked -lgcc, no libc) */
+int raise(int sig) { (void)sig; for (;;) sys3(NR_exit_group, 128, 0, 0); }
+
+static size_t slen(const char *s) { size_t n = 0; while (s[n]) n++; return n; }
+
+static void out(const char *s) { sys3(NR_write, 1, (long)s, (long)slen(s)); }
+
+static void outnum(long v)
+{
+    char b[24];
+    int i = (int)sizeof(b) - 1, neg = v < 0;
+    unsigned long u = neg ? (unsigned long)(-v) : (unsigned long)v;
+    b[i] = '\0';
+    if (!u) b[--i] = '0';
+    while (u) { b[--i] = (char)('0' + (u % 10)); u /= 10; }
+    if (neg) b[--i] = '-';
+    out(&b[i]);
+}
+
+static void outhex(unsigned v)
+{
+    char b[3] = { "0123456789abcdef"[(v >> 4) & 15], "0123456789abcdef"[v & 15], 0 };
+    out(b);
+}
+
+static void msleep(long ms)
+{
+    struct { long sec, nsec; } ts;
+    ts.sec = ms / 1000;
+    ts.nsec = (ms % 1000) * 1000000L;
+    sys3(NR_nanosleep, (long)&ts, 0, 0);
+}
+
+/* ---------- if_up (mirrors app_boot FUN_0003a958) ---------- */
+
+static void set_if_up(const char *name)
+{
+    char ifr[40];
+    long fd = sys3(NR_socket, AF_INET, SOCK_DGRAM, 0);
+    if (fd < 0) return;
+    memset(ifr, 0, sizeof(ifr));
+    memcpy(ifr, name, slen(name));
+    if (sys3(NR_ioctl, fd, SIOCGIFFLAGS, (long)ifr) == 0) {
+        short flags = *(short *)(ifr + 16);
+        *(short *)(ifr + 16) = flags | IFF_UP;
+        sys3(NR_ioctl, fd, SIOCSIFFLAGS, (long)ifr);
+    }
+    sys3(NR_close, fd, 0, 0);
+}
+
+/* ---------- shell helper for applying MCU net-info ---------- */
+
+static void run_shell(const char *cmd)
+{
+    long pid;
+    out("run_shell: fork...\n");
+    pid = sys3(NR_fork, 0, 0, 0);
+    out("run_shell: fork ret="); outnum(pid); out("\n");
+    if (pid == 0) {
+        char *argv[4];
+        char *envp[2];
+        argv[0] = "sh"; argv[1] = "-c"; argv[2] = (char *)cmd; argv[3] = 0;
+        envp[0] = "PATH=/bin:/sbin:/usr/bin:/usr/sbin:/moobox/bin";
+        envp[1] = 0;
+        sys3(NR_execve, (long)"/bin/sh", (long)argv, (long)envp);
+        sys3(NR_exit_group, 127, 0, 0);
+    }
+    /* parent: fire and forget (init reaps) */
+}
+
+static void fmt_ip(char *dst, const unsigned char *p)
+{
+    int n = 0, i;
+    for (i = 0; i < 4; i++) {
+        int v = p[i];
+        char tmp[4]; int t = 0;
+        if (v == 0) tmp[t++] = '0';
+        while (v) { tmp[t++] = (char)('0' + v % 10); v /= 10; }
+        while (t) dst[n++] = tmp[--t];
+        if (i < 3) dst[n++] = '.';
+    }
+    dst[n] = 0;
+}
+
+static void apply_netinfo(const unsigned char *a, int has_dns2)
+{
+    char ip[16], mask[16], gw[16], dns[16], dns2[16], cmd[256];
+    char *w = cmd;
+    const char *pre = "ifconfig iot0 ";
+    const char *mid1 = " netmask ";
+    const char *mid2 = "; route add default gw ";
+    const char *mid3 = " 2>/dev/null; echo nameserver ";
+    const char *mid4 = " > /tmp/resolv.conf; echo nameserver ";
+    const char *suf = " >> /tmp/resolv.conf";
+    const char *s;
+
+    fmt_ip(ip, a); fmt_ip(mask, a + 4); fmt_ip(gw, a + 8); fmt_ip(dns, a + 12);
+    if (has_dns2) fmt_ip(dns2, a + 16);
+
+    for (s = pre; *s; s++) *w++ = *s;
+    for (s = ip; *s; s++) *w++ = *s;
+    for (s = mid1; *s; s++) *w++ = *s;
+    for (s = mask; *s; s++) *w++ = *s;
+    for (s = mid2; *s; s++) *w++ = *s;
+    for (s = gw; *s; s++) *w++ = *s;
+    for (s = mid3; *s; s++) *w++ = *s;
+    for (s = dns; *s; s++) *w++ = *s;
+    if (has_dns2) {
+        for (s = mid4; *s; s++) *w++ = *s;
+        for (s = dns2; *s; s++) *w++ = *s;
+    }
+    for (s = suf; *s; s++) *w++ = *s;
+    *w = 0;
+
+    out("apply netinfo: "); out(cmd); out("\n");
+    run_shell(cmd);
+}
+
+/* ---------- netlink MCU channel ---------- */
+
+static long nlfd = -1;
+static unsigned long ev_counts[256];
+static unsigned long tx_b0 = 0, tx_2d = 0;
+static int creds_valid = 0;
+static unsigned char creds_pl[129];
+static int got_netinfo = 0;
+
+/* --- WiFi credentials -------------------------------------------------
+ * Sources, in priority order:
+ *  1. /tmp/sdcard/wifi.conf (user-provisioned from the SD card; the
+ *     supported way to (re)provision after flashing custom firmware,
+ *     since the vendor app cannot provision this firmware):
+ *         ssid=<network name>
+ *         psk=<password>
+ *     (# comments and blank lines ignored; CR/LF tolerated.)
+ *  2. /dev/mtd5 param partition (stock provisioning): SSID @1025, PSK @1153.
+ * Re-evaluated every 30s until EV_NET arrives, so a late-mounted SD card
+ * or a wifi.conf dropped in later still takes effect. PSK is never logged.
+ */
+static int ci_eq(const char *a, const char *b, int n)
+{
+    int i;
+    for (i = 0; i < n; i++) {
+        int ca = a[i], cb = b[i];
+        if (ca >= 'A' && ca <= 'Z') ca += 32;
+        if (cb >= 'A' && cb <= 'Z') cb += 32;
+        if (ca != cb) return 0;
+    }
+    return 1;
+}
+
+static int sd_creds(char *ssid, char *psk)
+{
+    long fd = sys3(NR_open, (long)"/tmp/sdcard/wifi.conf", 0, 0);
+    char line[160];
+    int n = 0, have_s = 0;
+    if (fd < 0) return 0;
+    ssid[0] = 0; psk[0] = 0;
+    for (;;) {
+        char c;
+        long r = sys3(NR_read, fd, (long)&c, 1);
+        if (r <= 0 || c == '\n') {
+            int end = n, i = 0;
+            while (end > 0 && (line[end-1] == '\r' || line[end-1] == ' ' || line[end-1] == '\t')) end--;
+            line[end] = 0;
+            while (i < end && (line[i] == ' ' || line[i] == '\t')) i++;
+            if (i < end && line[i] != '#') {
+                char *val = 0, *dst = 0;
+                if (end - i >= 5 && ci_eq(line + i, "ssid=", 5)) { val = line + i + 5; dst = ssid; }
+                else if (end - i >= 4 && ci_eq(line + i, "psk=", 4)) { val = line + i + 4; dst = psk; }
+                if (val) {
+                    int k = 0, j = 0;
+                    while (val[k] == ' ' || val[k] == '\t') k++;
+                    while (val[k] && j < 63) dst[j++] = val[k++];
+                    dst[j] = 0;
+                    if (dst == ssid) have_s = 1;
+                }
+            }
+            n = 0;
+            if (r <= 0) break;
+            continue;
+        }
+        if (n < (int)sizeof(line) - 1) line[n++] = c;
+    }
+    sys3(NR_close, fd, 0, 0);
+    return have_s && ssid[0];
+}
+
+static int load_creds(char *ssid, char *psk)   /* 1 = sdcard, 2 = mtd5, 0 = none */
+{
+    long fd;
+    if (sd_creds(ssid, psk)) return 1;
+    memset(ssid, 0, 64); memset(psk, 0, 64);
+    fd = sys3(NR_open, (long)"/dev/mtd5", 0, 0);
+    if (fd >= 0) {
+        sys3(NR_lseek, fd, 1025, 0);
+        sys3(NR_read, fd, (long)ssid, 63);
+        sys3(NR_lseek, fd, 1153, 0);
+        sys3(NR_read, fd, (long)psk, 63);
+        sys3(NR_close, fd, 0, 0);
+        ssid[63] = 0; psk[63] = 0;
+    }
+    return ssid[0] ? 2 : 0;
+}
+
+static void send_cmd(unsigned char cmd, const void *payload, int plen)
+{
+    unsigned char buf[2048];
+    unsigned char dst[12];
+    int inner = plen + 5;
+    int total = inner < 0x20 ? 0x30 : inner + 16;
+    unsigned char *p = buf + 16;
+
+    memset(buf, 0, sizeof(buf));
+    /* nlmsghdr */
+    *(unsigned *)(buf) = (unsigned)total;
+    *(unsigned short *)(buf + 4) = 0;     /* type */
+    *(unsigned short *)(buf + 6) = 0;     /* flags */
+    *(unsigned *)(buf + 8) = 0;           /* seq */
+    *(unsigned *)(buf + 12) = NL_PID;     /* pid */
+    /* inner oslink frame */
+    p[0] = 0x68;
+    p[1] = (unsigned char)(inner & 0xff);
+    p[2] = (unsigned char)((inner >> 8) & 0xff);
+    p[3] = cmd;
+    p[4] = 0;
+    if (plen > 0) memcpy(p + 5, payload, (size_t)plen);
+
+    memset(dst, 0, sizeof(dst));
+    *(unsigned short *)dst = AF_NETLINK;
+    sys6(NR_sendto, nlfd, (long)buf, total, 0, (long)dst, 12);
+    msleep(10);
+}
+
+/* drain for ms milliseconds, dispatching events; returns EV 0x22 count seen */
+static int drain(long ms)
+{
+    unsigned char buf[2048];
+    int got22 = 0;
+    long waited = 0;
+
+    while (waited < ms) {
+        struct { long fd; short events, revents; } pfd;
+        long slice = 100;
+        if (waited + slice > ms) slice = ms - waited;
+        pfd.fd = nlfd; pfd.events = 1; pfd.revents = 0; /* POLLIN */
+        {
+            long r = sys3(NR_poll, (long)&pfd, 1, slice);
+            if (r < 0) { msleep(50); waited += 50; continue; }
+            if (r == 0) { waited += slice; continue; }
+        }
+        {
+            long r;
+            memset(buf, 0, 64);
+            r = sys6(NR_recvfrom, nlfd, (long)buf, (long)sizeof(buf), 0, 0, 0);
+            if (r <= 16) { msleep(20); waited += 20; continue; }
+            {
+                unsigned nlen = *(unsigned *)buf;
+                const unsigned char *in = buf + 16;
+                unsigned char type;
+                if (nlen < 21 || nlen > (unsigned)r + 16) { waited += 20; continue; }
+                type = in[3];
+                ev_counts[type]++;
+                out("EV "); outhex(type); out(" nl="); outnum(nlen); out("\n");
+                if (type == 0x22) {
+                    got22++;
+                } else if (type == 0x51) {          /* EVENT_NET */
+                    got_netinfo = 1;
+                    if (nlen >= 37) apply_netinfo(in + 5, 0);
+                    { unsigned char one = 1; send_cmd(0x62, &one, 1); } /* app_boot net-up ack */
+                } else if (type == 0x54) {          /* EVENT_NET2 */
+                    got_netinfo = 1;
+                    if (nlen >= 41) apply_netinfo(in + 5, 1);
+                    { unsigned char one = 1; send_cmd(0x62, &one, 1); } /* app_boot net-up ack */
+                } else if (type == 0x80) {          /* ACK */
+                    out("ACK sub="); outhex(in[5]);
+                    if (nlen >= 26) { out(" ret="); outnum(*(int *)(in + 6)); }
+                    out("\n");
+                } else if (type == 0x61) {
+                    out("EV wifi-disconnect(0x61) ignored\n");
+                }
+            }
+        }
+    }
+    return got22;
+}
+
+static void summary(void)
+{
+    int i;
+    out("heart up: tx_b0="); outnum((long)tx_b0);
+    out(" tx_2d="); outnum((long)tx_2d);
+    out(" ev22="); outnum((long)ev_counts[0x22]);
+    out(" ev51="); outnum((long)ev_counts[0x51]);
+    out(" ev54="); outnum((long)ev_counts[0x54]);
+    out(" ev80="); outnum((long)ev_counts[0x80]);
+    out("\n");
+    (void)i;
+}
+
+void _start(void)
+{
+    unsigned char dst[12];
+    long tries;
+
+    out("mcu_heart: starting\n");
+
+    for (tries = 0; tries < 20; tries++) {
+        set_if_up("iot0");
+        set_if_up("lo");
+        msleep(200);
+    }
+    set_if_up("iot0");
+    set_if_up("lo");
+
+    /* open netlink, bind pid 100; retry while app_boot still holds it */
+    for (;;) {
+        unsigned char sa[12];
+        nlfd = sys3(NR_socket, AF_NETLINK, SOCK_RAW, NL_PROTO);
+        if (nlfd < 0) { out("socket failed\n"); msleep(1000); continue; }
+        memset(sa, 0, sizeof(sa));
+        *(unsigned short *)sa = AF_NETLINK;
+        *(unsigned *)(sa + 4) = NL_PID;
+        if (sys3(NR_bind, nlfd, (long)sa, 12) == 0) break;
+        out("bind pid100 busy, retry\n");
+        sys3(NR_close, nlfd, 0, 0);
+        msleep(1000);
+    }
+    out("bound pid100, init handshake\n");
+
+    /* mirrors mo_mcu_init + CheckVersion + GetStatus */
+    send_cmd(0x25, 0, 0);
+    send_cmd(0x23, 0, 0);
+    {
+        unsigned char b = 0;
+        send_cmd(0x3d, &b, 1);       /* SetBatLed(0) */
+    }
+    send_cmd(0xb0, 0, 0);
+    send_cmd(0x20, 0, 0);            /* GetVersion */
+    send_cmd(0x21, 0, 0);            /* GetStatus */
+    drain(500);
+
+    /*
+     * WiFi connect via oslink cmd 0x60 (mirrors app_boot FUN_0003cca0):
+     * payload = ssid[64] + psk[64] + type(0) = 129 bytes, creds read at
+     * runtime: /tmp/sdcard/wifi.conf (ssid=/psk=) takes precedence,
+     * else /dev/mtd5 (param partition): SSID @1025, PSK @1153.
+     * The MCU associates + DHCPs itself and replies with EV_NET (0x51/0x54),
+     * which drain() applies to iot0. Re-sent every 30s until first EV_NET.
+     */
+    {
+        char ssid[64], psk[64];
+        int src = load_creds(ssid, psk);
+        if (src) {
+            unsigned char pl[129];
+            memset(pl, 0, sizeof(pl));
+            memcpy(pl, ssid, slen(ssid));
+            memcpy(pl + 64, psk, slen(psk));
+            pl[128] = 0;
+            out("oslink WIFI_CONNECT ssid="); out(ssid);
+            out(src == 1 ? " src=sdcard\n" : " src=mtd5\n");
+            send_cmd(0x60, pl, 129);
+            creds_valid = 1;
+            memcpy(creds_pl, pl, 129);
+        } else {
+            out("no creds yet (no sdcard wifi.conf, mtd5 empty), will retry\n");
+        }
+    }
+
+    out("entering 1Hz heartbeat loop\n");
+    {
+        long i = 0;
+        for (;;) {
+            out("iter "); outnum(i); out("\n");
+            send_cmd(0xb0, 0, 0);
+            tx_b0++;
+            if (!got_netinfo && i > 0 && i % 30 == 0) {
+                /* Re-evaluate creds: SD card may have mounted late, or
+                 * wifi.conf/mtd5 may have changed. Resend if different;
+                 * otherwise repeat the cached CONNECT while waiting. */
+                char ssid[64], psk[64];
+                int src = load_creds(ssid, psk);
+                unsigned char pl[129];
+                int diff = !creds_valid, k;
+                memset(pl, 0, sizeof(pl));
+                if (src) {
+                    memcpy(pl, ssid, slen(ssid));
+                    memcpy(pl + 64, psk, slen(psk));
+                    pl[128] = 0;
+                    for (k = 0; k < 129; k++) if (pl[k] != creds_pl[k]) diff = 1;
+                }
+                if (src && diff) {
+                    out("oslink WIFI_CONNECT (retry) ssid="); out(ssid);
+                    out(src == 1 ? " src=sdcard\n" : " src=mtd5\n");
+                    send_cmd(0x60, pl, 129);
+                    creds_valid = 1;
+                    memcpy(creds_pl, pl, 129);
+                } else if (creds_valid) {
+                    out("no EV_NET yet, resending WIFI_CONNECT\n");
+                    send_cmd(0x60, creds_pl, 129);
+                }
+            }
+            if (i % 5 == 0) {
+                send_cmd(0x2d, 0, 0);
+                tx_2d++;
+            }
+            drain(1000);
+            i++;
+            if (i % 60 == 0) summary();
+        }
+    }
+}

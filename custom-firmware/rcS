@@ -1,0 +1,70 @@
+#!/bin/sh
+# Telnet-only boot for BCR2 V10: app_media kept as media engine only;
+# no app_boot / app_watchdog / mortsp / other app_* control binaries.
+# mcu_heart emulates app_boot's MCU heartbeat (netlink proto 30, pid 100,
+# oslink cmd 0xb0 @1Hz + 0x2d poll) so the AIC8800 MCU does not watchdog-reset
+# the board, reads WiFi creds from /dev/mtd5 at runtime, issues oslink
+# WIFI_CONNECT (0x60), and applies the MCU-reported IP (EV_NET 0x51/0x54).
+export PATH=$PATH:/oem/usr/ko/:/moobox/bin:/moobox:/bin
+export LD_LIBRARY_PATH=$HOME/usr/lib:$HOME/lib:/moobox:/moobox/lib:$LD_LIBRARY_PATH
+echo 256 > /proc/sys/kernel/threads-max
+
+# Media engine (sensor/ISP/MPP statically linked inside) - frame source for rtspd.
+# mortsp replaced by our own rtsp server speaking app_media's 5001/UDP + 5002/TCP feed.
+/tb/app_media &
+
+cd /oem/usr/ko
+insmod mtd_blkdevs.ko
+insmod mtdblock.ko
+insmod spi-nor.ko
+mdev -d
+
+mount /dev/mtdblock9 /moobox
+
+insmod dw_mmc.ko
+insmod dw_mmc-pltfm.ko
+insmod dw_mmc-rockchip.ko
+
+# Delayed SD filesystem modules (same as stock)
+(sleep 1 && cd /oem/usr/ko && \
+  test ! -f mmc_block.ko || insmod mmc_block.ko; \
+  test ! -f nls_cp936.ko || insmod nls_cp936.ko; \
+  test ! -f fat.ko       || insmod fat.ko; \
+  test ! -f vfat.ko      || insmod vfat.ko; \
+  test ! -f exfat.ko     || insmod exfat.ko) &
+
+cd /moobox/ko
+echo "start aic8800_netdrv" > /dev/kmsg
+insmod aic8800_netdrv.ko
+sleep 1
+
+# MCU heartbeat + WiFi connect (reads creds from /dev/mtd5 itself)
+nohup /bin/mcu_heart > /tmp/heart.log 2>&1 &
+nohup /bin/rtspd > /tmp/rtspd.log 2>&1 &
+
+# SD logger: whenever the SD card is present (automounted at /tmp/sdcard by
+# mdev hotplug), mirror heart.log + dmesg onto it every 10s, plus a boot.log
+# liveness trail - so failures can be diagnosed by pulling the card.
+(
+  while ! mountpoint -q /tmp/sdcard 2>/dev/null; do sleep 2; done
+  echo "sdcard mounted $(date)" >> /tmp/sdcard/boot.log
+  while true; do
+    cat /tmp/heart.log > /tmp/sdcard/heart.log 2>/dev/null
+    cat /tmp/rtspd.log > /tmp/sdcard/rtspd.log 2>/dev/null
+    dmesg > /tmp/sdcard/dmesg.log 2>/dev/null
+    echo "$(date) alive" >> /tmp/sdcard/boot.log
+    sleep 10
+  done
+) &
+
+# Stock OTA watchers (self-update via SD card): check_sd_ota.sh picks up
+# BC7* files in /tmp/sdcard/upgrade/, ota(-f) stages /tmp/soc_fw.bin +
+# /tmp/enableota, check_minota.sh then runs minota. mcu_heart is never
+# killed by these, so the MCU heartbeat continues through the flash.
+nohup sh /bin/check_sd_ota.sh > /tmp/sd_ota_check.log 2>&1 &
+nohup sh /bin/check_minota.sh > /tmp/minota_check.log 2>&1 &
+
+# Telnet shell on port 23
+telnetd -l /bin/sh -p 23
+
+echo "telnet-only boot done" > /dev/kmsg

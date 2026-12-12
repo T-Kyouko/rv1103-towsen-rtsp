@@ -78,22 +78,22 @@
         <div class="streams">
             <div class="stream-card">
                 <h3>Main Stream (HEVC/H.265)</h3>
-                <div class="url">rtsp://YOUR_CAMERA_IP:8554/stream0:0</div>
+                <div class="url">rtsp://YOUR_CAMERA_IP:8554/chn0</div>
                 <video controls autoplay playsinline>
-                    <source src="rtsp://YOUR_CAMERA_IP:8554/stream0:0" />
+                    <source src="rtsp://YOUR_CAMERA_IP:8554/chn0" />
                     <p>Your browser doesn't support RTSP playback. Use VLC:</p>
-                    <code>vlc rtsp://YOUR_CAMERA_IP:8554/stream0:0</code>
+                    <code>vlc rtsp://YOUR_CAMERA_IP:8554/chn0</code>
                 </video>
                 <div class="note">2560×1440 • HEVC • Main stream</div>
             </div>
 
             <div class="stream-card">
                 <h3>Sub Stream (AVC/H.264)</h3>
-                <div class="url">rtsp://YOUR_CAMERA_IP:8554/stream0:1</div>
+                <div class="url">rtsp://YOUR_CAMERA_IP:8554/chn1</div>
                 <video controls autoplay playsinline>
-                    <source src="rtsp://YOUR_CAMERA_IP:8554/stream0:1" />
+                    <source src="rtsp://YOUR_CAMERA_IP:8554/chn1" />
                     <p>Your browser doesn't support RTSP playback. Use VLC:</p>
-                    <code>vlc rtsp://YOUR_CAMERA_IP:8554/stream0:1</code>
+                    <code>vlc rtsp://YOUR_CAMERA_IP:8554/chn1</code>
                 </video>
                 <div class="note">640×360 • AVC • Sub stream (lower bandwidth)</div>
             </div>
@@ -104,7 +104,7 @@
             <ul>
                 <li><strong>Telnet:</strong> <code>telnet YOUR_CAMERA_IP 23</code> (root shell, no password)</li>
                 <li><strong>Telnet (backup):</strong> <code>telnet YOUR_CAMERA_IP 2323</code></li>
-                <li><strong>RTSP Server:</strong> mortsp on port 8554</li>
+                <li><strong>RTSP Server:</strong> rtspd (custom firmware) or mortsp (legacy SD method) on port 8554</li>
                 <li><strong>Video Encoder:</strong> /tb/app_media (HEVC 2560×1440 + AVC 640×360)</li>
                 <li class="status-ok">✅ Persistent across reboots via SD card scripts</li>
                 <li class="status-warn">⚠️ AI object detection not functional (RKNN models missing)</li>
@@ -116,7 +116,7 @@
             <ul>
                 <li>Open VLC Media Player</li>
                 <li>Media → Open Network Stream</li>
-                <li>Enter: <code>rtsp://YOUR_CAMERA_IP:8554/stream0:1</code></li>
+                <li>Enter: <code>rtsp://YOUR_CAMERA_IP:8554/chn1</code></li>
                 <li>Click Play</li>
             </ul>
         </div>
