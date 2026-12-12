@@ -52,6 +52,7 @@
 
 #define SIOCGIFFLAGS 0x8913
 #define SIOCSIFFLAGS 0x8914
+#define SIOCGIFADDR  0x8915
 #define IFF_UP       0x1
 
 typedef unsigned long size_t;
@@ -169,7 +170,24 @@ static void set_if_up(const char *name)
     sys3(NR_close, fd, 0, 0);
 }
 
-/* ---------- shell helper for applying MCU net-info ---------- */
+/* Does the interface currently hold a non-zero IPv4 address?
+ * Used to supervise the link: the camera may sit somewhere unreachable,
+ * so it must recover by itself when the AP or lease disappears. */
+static int if_has_ip(const char *name)
+{
+    char ifr[40];
+    long fd = sys3(NR_socket, AF_INET, SOCK_DGRAM, 0);
+    int ok = 0;
+    if (fd < 0) return 0;
+    memset(ifr, 0, sizeof(ifr));
+    memcpy(ifr, name, slen(name));
+    if (sys3(NR_ioctl, fd, SIOCGIFADDR, (long)ifr) == 0) {
+        /* ifr[16..] is the returned struct sockaddr_in: addr at +20 */
+        if (*(unsigned *)(ifr + 20) != 0) ok = 1;
+    }
+    sys3(NR_close, fd, 0, 0);
+    return ok;
+}
 
 static void run_shell(const char *cmd)
 {
@@ -245,6 +263,7 @@ static unsigned long tx_b0 = 0, tx_2d = 0;
 static int creds_valid = 0;
 static unsigned char creds_pl[129];
 static int got_netinfo = 0;
+static int disconn_seen = 0;   /* MCU reported WiFi disconnect (EV 0x61) */
 
 /* --- WiFi credentials -------------------------------------------------
  * Sources, in priority order:
@@ -327,7 +346,7 @@ static int load_creds(char *ssid, char *psk)   /* 1 = sdcard, 2 = mtd5, 0 = none
 static void send_cmd(unsigned char cmd, const void *payload, int plen)
 {
     unsigned char buf[2048];
-    unsigned char dst[12];
+
     int inner = plen + 5;
     int total = inner < 0x20 ? 0x30 : inner + 16;
     unsigned char *p = buf + 16;
@@ -347,9 +366,12 @@ static void send_cmd(unsigned char cmd, const void *payload, int plen)
     p[4] = 0;
     if (plen > 0) memcpy(p + 5, payload, (size_t)plen);
 
-    memset(dst, 0, sizeof(dst));
-    *(unsigned short *)dst = AF_NETLINK;
-    sys6(NR_sendto, nlfd, (long)buf, total, 0, (long)dst, 12);
+    {
+        unsigned char dst[12];
+        memset(dst, 0, sizeof(dst));
+        *(unsigned short *)dst = AF_NETLINK;
+        sys6(NR_sendto, nlfd, (long)buf, total, 0, (long)dst, 12);
+    }
     msleep(10);
 }
 
@@ -398,7 +420,8 @@ static int drain(long ms)
                     if (nlen >= 26) { out(" ret="); outnum(*(int *)(in + 6)); }
                     out("\n");
                 } else if (type == 0x61) {
-                    out("EV wifi-disconnect(0x61) ignored\n");
+                    out("EV wifi-disconnect(0x61) -> will reconnect\n");
+                    disconn_seen = 1;
                 }
             }
         }
@@ -419,9 +442,34 @@ static void summary(void)
     (void)i;
 }
 
+/* Read the current credentials and ask the MCU to (re)connect. Called at
+ * boot and on every recovery attempt, so a wifi.conf that shows up later
+ * (late SD mount, card inserted, or edited in place) is picked up. */
+static void wifi_connect_now(void)
+{
+    char ssid[64], psk[64];
+    int src = load_creds(ssid, psk);
+    if (!src) {
+        out("no creds (no sdcard wifi.conf, mtd5 empty)\n");
+        return;
+    }
+    {
+        unsigned char pl[129];
+        memset(pl, 0, sizeof(pl));
+        memcpy(pl, ssid, slen(ssid));
+        memcpy(pl + 64, psk, slen(psk));
+        pl[128] = 0;
+        out("oslink WIFI_CONNECT ssid="); out(ssid);
+        out(src == 1 ? " src=sdcard\n" : " src=mtd5\n");
+        send_cmd(0x60, pl, 129);
+        creds_valid = 1;
+        memcpy(creds_pl, pl, 129);
+    }
+}
+
 void _start(void)
 {
-    unsigned char dst[12];
+
     long tries;
 
     out("mcu_heart: starting\n");
@@ -467,65 +515,55 @@ void _start(void)
      * runtime: /tmp/sdcard/wifi.conf (ssid=/psk=) takes precedence,
      * else /dev/mtd5 (param partition): SSID @1025, PSK @1153.
      * The MCU associates + DHCPs itself and replies with EV_NET (0x51/0x54),
-     * which drain() applies to iot0. Re-sent every 30s until first EV_NET.
+     * which drain() applies to iot0.
      */
-    {
-        char ssid[64], psk[64];
-        int src = load_creds(ssid, psk);
-        if (src) {
-            unsigned char pl[129];
-            memset(pl, 0, sizeof(pl));
-            memcpy(pl, ssid, slen(ssid));
-            memcpy(pl + 64, psk, slen(psk));
-            pl[128] = 0;
-            out("oslink WIFI_CONNECT ssid="); out(ssid);
-            out(src == 1 ? " src=sdcard\n" : " src=mtd5\n");
-            send_cmd(0x60, pl, 129);
-            creds_valid = 1;
-            memcpy(creds_pl, pl, 129);
-        } else {
-            out("no creds yet (no sdcard wifi.conf, mtd5 empty), will retry\n");
-        }
-    }
+    wifi_connect_now();
 
     out("entering 1Hz heartbeat loop\n");
     {
         long i = 0;
+        long down = 1;   /* ticks without an address; 1 so first retry is at 30s */
         for (;;) {
             out("iter "); outnum(i); out("\n");
             send_cmd(0xb0, 0, 0);
             tx_b0++;
-            if (!got_netinfo && i > 0 && i % 30 == 0) {
-                /* Re-evaluate creds: SD card may have mounted late, or
-                 * wifi.conf/mtd5 may have changed. Resend if different;
-                 * otherwise repeat the cached CONNECT while waiting. */
-                char ssid[64], psk[64];
-                int src = load_creds(ssid, psk);
-                unsigned char pl[129];
-                int diff = !creds_valid, k;
-                memset(pl, 0, sizeof(pl));
-                if (src) {
-                    memcpy(pl, ssid, slen(ssid));
-                    memcpy(pl + 64, psk, slen(psk));
-                    pl[128] = 0;
-                    for (k = 0; k < 129; k++) if (pl[k] != creds_pl[k]) diff = 1;
-                }
-                if (src && diff) {
-                    out("oslink WIFI_CONNECT (retry) ssid="); out(ssid);
-                    out(src == 1 ? " src=sdcard\n" : " src=mtd5\n");
-                    send_cmd(0x60, pl, 129);
-                    creds_valid = 1;
-                    memcpy(creds_pl, pl, 129);
-                } else if (creds_valid) {
-                    out("no EV_NET yet, resending WIFI_CONNECT\n");
-                    send_cmd(0x60, creds_pl, 129);
-                }
-            }
             if (i % 5 == 0) {
                 send_cmd(0x2d, 0, 0);
                 tx_2d++;
             }
             drain(1000);
+
+            /* ---- link supervision / self-heal ----
+             * The camera can be mounted out of reach, so it must come back
+             * on its own: the MCU tells us when the AP drops (EV 0x61), and
+             * we also poll iot0 for a live address in case the lease is
+             * lost silently. Every retry re-reads the credentials, so a
+             * wifi.conf that appears later (late SD mount, card inserted,
+             * or edited) is picked up without a reboot. */
+            if (disconn_seen) {
+                disconn_seen = 0;
+                out("reconnect after disconnect event\n");
+                got_netinfo = 0;
+                down = 0;
+                wifi_connect_now();
+            }
+            if (!if_has_ip("iot0")) {
+                if (got_netinfo) {
+                    out("iot0 lost its address -> reconnect\n");
+                    got_netinfo = 0;
+                    down = 0;
+                }
+                down++;
+                if (down == 1 || (down % 30) == 0) {
+                    out("link down for "); outnum(down); out("s, retrying\n");
+                    wifi_connect_now();
+                }
+            } else if (down > 1) {
+                out("iot0 back up after "); outnum(down); out("s\n");
+                down = 0;
+            } else {
+                down = 0;
+            }
             i++;
             if (i % 60 == 0) summary();
         }

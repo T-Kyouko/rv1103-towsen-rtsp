@@ -48,7 +48,7 @@ this camera model flashes cleanly. Reverse-engineered format details are in
    **otherwise empty card** — the stock firmware also runs anything it finds
    in `test_shell/`, so don't mix old helper scripts in.
 3. Copy **`BC7telnet.bin`** (in this repo, md5
-   `132dae110e283fccae31e8c731955c45`) into that folder — i.e. the file
+   `72789cab6a19a2ca433ae98fa45a6797`) into that folder — i.e. the file
    must end up at `upgrade/BC7telnet.bin`. The file name must start with
    `BC7` — that's what the stock boot script looks for. Verify the md5
    after copying.
@@ -91,12 +91,25 @@ into the image**. Resolution order:
    i.e. the credentials the camera already used with the stock firmware and
    vendor app. On an already-provisioned camera, **no action needed**.
 
-`mcu_heart` tries the SD file first, then the param partition, and
-re-checks every 30 s until the network comes up — so you can drop a
-`wifi.conf` onto an already-running camera and it will connect without a
-reboot. `wifi.conf` wins over the partition, so a card lets you re-home a
-camera to a different network. Removing `wifi.conf` makes the camera fall
-back to the partition credentials on the next check.
+`mcu_heart` tries the SD file first, then the param partition. It re-reads
+both on **every reconnect attempt**, so a `wifi.conf` that appears later
+(card mounted late, inserted, or edited) is picked up without a reboot.
+`wifi.conf` wins over the partition, so a card lets you re-home a camera to
+a different network; removing it makes the camera fall back to the partition
+credentials.
+
+**Self-heal.** The camera is often mounted somewhere you can't reach, so it
+recovers on its own: it reacts to the MCU's WiFi-disconnect event and also
+polls whether `iot0` still holds an address, then re-associates and
+re-applies the lease. Verified on hardware by clearing the interface
+address — the camera had its address, route and DNS back within 10 s, and
+the log showed it re-reading the credential source (`src=sdcard`, or
+`src=mtd5` when the SD file was hidden).
+
+Verified on hardware (BCR2 V10, OTA-flashed image): with `wifi.conf` on the
+card the boot log reports `src=sdcard`, the MCU returns the lease, and
+address/route/DNS are applied; with the file removed the same boot reports
+`src=mtd5`.
 
 The vendor app cannot provision a camera running this firmware (it expects
 the stock firmware's services), so **this SD-card file is the way to change
@@ -144,10 +157,13 @@ Only the rootfs (EROFS) partition differs from stock; everything else in the
    (SD-card `wifi.conf` first, falling back to `/dev/mtd5`) and issues the
    MCU's connect command (`0x60`); the MCU associates and DHCPs internally,
    then reports the lease (`EV_NET`), which `mcu_heart` applies
-   (address/route/DNS) and ACKs. Note the kernel has no
-   cfg80211/nl80211/wext, so `wpa_supplicant`/`iw` cannot drive this radio —
-   the driver's private ioctl path was tested and does **not** produce a
-   usable association; the MCU path above is the working one.
+   (address/route/DNS) and ACKs. It also supervises the link: on the MCU's
+   disconnect event or when `iot0` loses its address it re-reads the
+   credentials and reconnects, so an unreachable camera recovers by itself.
+   Note the kernel has no cfg80211/nl80211/wext, so `wpa_supplicant`/`iw`
+   cannot drive this radio — the driver's private ioctl path was tested and
+   does **not** produce a usable association; the MCU path above is the
+   working one.
 5. **`rtspd` replaces `mortsp`.** Our own RTSP server reassembles
    `app_media`'s chunk-framed feed (16-byte chunk header, magic `0x6868`;
    25-byte frame header with channel/type/timestamp) and serves:
