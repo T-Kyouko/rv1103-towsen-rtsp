@@ -267,6 +267,52 @@ static int disconn_seen = 0;   /* MCU reported WiFi disconnect (EV 0x61) */
 static int persist_wanted = 0; /* wifi.conf asked us to copy creds to mtd5 */
 static int persist_force = 0;  /* rewrite even if the block already matches */
 
+/* Battery / radio status from the MCU's status reply (event 0x22). Field
+ * offsets taken from stock app_boot's oslink dispatcher (FUN_0003aeec), where
+ * payload base = frame + 5: state u8 @+6, percent u16 @+7, vbat i32 @+9,
+ * ibat i32 @+13, rssi i8 @+18. */
+static int bat_pct = -1;       /* raw MCU 'battery_perc' field (not a %) */
+static int bat_state = -1;     /* 1 in use, 2 charging, 3 charged/full */
+static long bat_vbat = 0;      /* millivolts reported by the MCU */
+static long bat_ibat = 0;      /* current reported by the MCU */
+static int bat_rssi = 0;
+
+static void app_str(char *b, int *n, const char *s)
+{
+    while (*s) b[(*n)++] = *s++;
+}
+
+static void app_num(char *b, int *n, long v)
+{
+    char t[12];
+    int k = 0;
+    unsigned long u = v < 0 ? (unsigned long)(-v) : (unsigned long)v;
+    if (v < 0) b[(*n)++] = '-';
+    if (!u) t[k++] = '0';
+    while (u) { t[k++] = (char)('0' + (u % 10)); u /= 10; }
+    while (k) b[(*n)++] = t[--k];
+}
+
+/* Publish the latest MCU status to /tmp/bat.txt so it can be read over
+ * telnet (or served by anything that can read a file). */
+static void bat_write_file(void)
+{
+    char b[160];
+    int n = 0;
+    long fd;
+    if (bat_state < 0) return;
+    app_str(b, &n, "state=");   app_num(b, &n, bat_state); b[n++] = '\n';
+    app_str(b, &n, "vbat_mv="); app_num(b, &n, bat_vbat); b[n++] = '\n';
+    app_str(b, &n, "curr=");    app_num(b, &n, bat_ibat); b[n++] = '\n';
+    app_str(b, &n, "rssi=");    app_num(b, &n, bat_rssi); b[n++] = '\n';
+    app_str(b, &n, "bat_raw="); app_num(b, &n, bat_pct); b[n++] = '\n';
+    fd = sys3(NR_open, (long)"/tmp/bat.txt", 0x241, 0644);
+    if (fd >= 0) {
+        sys3(NR_write, fd, (long)b, n);
+        sys3(NR_close, fd, 0, 0);
+    }
+}
+
 /* Param partition (mtd5, "param") credential layout, from app_boot:
  *   base + 0    = 1                 (configured flag)
  *   base + 1    = SSID  [128 bytes]
@@ -434,6 +480,23 @@ static int drain(long ms)
                 out("EV "); outhex(type); out(" nl="); outnum(nlen); out("\n");
                 if (type == 0x22) {
                     got22++;
+                    /* dump the status payload once in a while so the field
+                     * layout can be verified against real values */
+                    if ((got22 % 12) == 1) {
+                        int k;
+                        out("EV22 raw:");
+                        for (k = 5; k < 40; k++) { out(" "); outhex(in[k]); }
+                        out("\n");
+                    }
+                    /* status reply carries the battery and RSSI */
+                    if (nlen >= 16 + 5 + 24) {
+                        bat_state = in[11];
+                        bat_pct = in[12] | (in[13] << 8);
+                        bat_vbat = (long)(in[14] | (in[15] << 8) | (in[16] << 16) | (in[17] << 24));
+                        bat_ibat = (long)(in[18] | (in[19] << 8) | (in[20] << 16) | (in[21] << 24));
+                        bat_rssi = (signed char)in[23];
+                        bat_write_file();
+                    }
                 } else if (type == 0x51) {          /* EVENT_NET */
                     got_netinfo = 1;
                     if (nlen >= 37) apply_netinfo(in + 5, 0);
@@ -465,6 +528,11 @@ static void summary(void)
     out(" ev51="); outnum((long)ev_counts[0x51]);
     out(" ev54="); outnum((long)ev_counts[0x54]);
     out(" ev80="); outnum((long)ev_counts[0x80]);
+    out(" | st="); outnum(bat_state);
+    out(" vbat_mv="); outnum(bat_vbat);
+    out(" curr="); outnum(bat_ibat);
+    out(" rssi="); outnum(bat_rssi);
+    out(" bat_raw="); outnum(bat_pct);
     out("\n");
     (void)i;
 }

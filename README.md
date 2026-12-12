@@ -48,7 +48,7 @@ this camera model flashes cleanly. Reverse-engineered format details are in
    **otherwise empty card** — the stock firmware also runs anything it finds
    in `test_shell/`, so don't mix old helper scripts in.
 3. Copy **`BC7telnet.bin`** (in this repo, md5
-   `c0ca99920b5025cc77a6e6558987cf8d`) into that folder — i.e. the file
+   `17a64509ba0013b47dff7e85049048e7`) into that folder — i.e. the file
    must end up at `upgrade/BC7telnet.bin`. The file name must start with
    `BC7` — that's what the stock boot script looks for. Verify the md5
    after copying.
@@ -64,6 +64,10 @@ this camera model flashes cleanly. Reverse-engineered format details are in
    `rtsp://<camera-ip>:8554/chn1` in VLC. (Measured on BCR2 V10: boot log
    started and network was back at ~25–30 s after power-on; telnet and
    RTSP were open then.)
+
+   There is also a **status dashboard** at `http://<camera-ip>:8080/` which
+   plays the sub-stream in the browser and shows battery, RSSI, temperature,
+   SD usage and the heartbeat state — see [Status dashboard](#status-dashboard-and-browser-video).
 
 **What you'll see on the card afterwards:** the `upgrade/` folder is empty
 (the stock script deletes the package after staging it), and the card root
@@ -230,6 +234,41 @@ rtsp://<camera-ip>:8554/chn1   # Sub stream, AVC 640×360 + audio
 (With the legacy SD-script method below, stock `mortsp` serves the same
 cameras as `stream0:0` / `stream0:1`.)
 
+## Status dashboard and browser video
+
+`http://<camera-ip>:8080/` — a small web server (`webmon`) that needs no app
+and no cloud:
+
+| Endpoint | What |
+|---|---|
+| `/` | dashboard: live video + battery, network, system, storage, heartbeat, processes |
+| `/api/status` | the same data as JSON |
+| `/init.mp4`, `/stream.mp4` | fragmented MP4 of the sub-stream, for MSE players |
+| `/bat.txt` | raw MCU status (state, voltage, current, RSSI) |
+
+It is deliberately **sub-stream only** (chn1, 640×360 H.264): browsers can't
+play RTSP, so `webmon` muxes the sub-stream into fragmented MP4 and the page
+plays it with MediaSource. The 4K/HEVC main stream is never touched.
+
+How it fits together, and the limits found on this hardware:
+
+- `webmon` is an **RTSP client of `rtspd`** (`/chn1`, interleaved TCP), not a
+  consumer of `app_media` directly — `app_media` accepts a single feed client
+  and `rtspd` already owns it.
+- SPS/PPS are taken from `rtspd`'s SDP (`sprop-parameter-sets`), so the init
+  segment is correct even on a late join; a background child refreshes it every
+  20 s and survives `rtspd` restarts.
+- The camera has ~23 MB RAM, so the page is intentionally light and the muxer
+  buffers are small.
+- `app_media` has been observed to exit by itself (~35 s after boot), which
+  silently kills all video; `rcS` therefore supervises it — but only restarts
+  it after 3 consecutive misses, because an eager restart loop exhausted the
+  process table on this box.
+- Wireless byte counters read 0: the MCU owns the WiFi link, so `iot0`'s
+  netdev counters never move. Battery is reported by the MCU as voltage and a
+  charge state; there is **no true percentage** in the protocol, so the
+  dashboard's percentage is an estimate from voltage (shown while discharging).
+
 ## AI Features
 
 Person-detection bounding boxes (the blue rectangle that follows people in
@@ -263,6 +302,7 @@ Sources for everything that differs from stock live in `custom-firmware/`:
 | `rcS` | Replacement init (install as `/etc/init.d/rcS` in the EROFS rootfs) |
 | `mcu_heart.c` | Freestanding (no libc) heartbeat + WiFi bring-up daemon (self-heal, optional credential persistence) |
 | `rtspd.c` | RTSP server (musl static build) |
+| `webmon.c` | Status dashboard + fMP4/MSE browser video (musl static) |
 | `fw.py` | Inspect/repack the 16 MiB image (FIT patching, self-verifying) |
 | `make_ota.py` | Pack an OTA update file (`BC7*.bin`) from a full firmware image |
 
@@ -307,7 +347,7 @@ with `MCU` go to a separate MCU updater — don't use them.
 
 ```
 BC7telnet.bin          # OTA update package (installs the modified firmware)
-custom-firmware/       # rcS, mcu_heart.c, rtspd.c, fw.py, make_ota.py
+custom-firmware/       # rcS, mcu_heart.c, rtspd.c, webmon.c, fw.py, make_ota.py
 firmware-extraction/   # CH341A dump + EROFS extraction guide
 persistent-access/     # Legacy SD-card hack (superseded, kept for reference)
 rtsp/                  # Simple HTML viewer for the RTSP streams

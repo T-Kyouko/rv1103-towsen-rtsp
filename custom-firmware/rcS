@@ -11,7 +11,28 @@ echo 256 > /proc/sys/kernel/threads-max
 
 # Media engine (sensor/ISP/MPP statically linked inside) - frame source for rtspd.
 # mortsp replaced by our own rtsp server speaking app_media's 5001/UDP + 5002/TCP feed.
-/tb/app_media &
+/tb/app_media > /tmp/app_media.log 2>&1 &
+
+# app_media can exit by itself, which silently kills the video feed. Restart
+# it, but gently: only after several consecutive misses, so a transient blip
+# (or a busy system that cannot fork right now) does not turn into a flap.
+(
+  miss=0
+  while true; do
+    sleep 20
+    if ps | grep -v grep | grep -q '[/]tb/app_media'; then
+      miss=0
+    else
+      miss=$((miss + 1))
+      if [ $miss -ge 3 ]; then
+        echo "$(date) app_media gone x$miss, restarting" >> /tmp/app_media_sup.log
+        /tb/app_media >> /tmp/app_media.log 2>&1 &
+        miss=0
+        sleep 30
+      fi
+    fi
+  done
+) &
 
 cd /oem/usr/ko
 insmod mtd_blkdevs.ko
@@ -41,6 +62,8 @@ sleep 1
 # MCU heartbeat + WiFi connect (reads creds from /dev/mtd5 itself)
 nohup /bin/mcu_heart > /tmp/heart.log 2>&1 &
 nohup /bin/rtspd > /tmp/rtspd.log 2>&1 &
+# Status web server: dashboard + JSON + browser (MSE) view of the sub-stream
+nohup /bin/webmon > /tmp/webmon.log 2>&1 &
 
 # SD logger: whenever the SD card is present (automounted at /tmp/sdcard by
 # mdev hotplug), mirror heart.log + dmesg onto it every 10s, plus a boot.log
