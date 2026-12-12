@@ -264,6 +264,18 @@ static int creds_valid = 0;
 static unsigned char creds_pl[129];
 static int got_netinfo = 0;
 static int disconn_seen = 0;   /* MCU reported WiFi disconnect (EV 0x61) */
+static int persist_wanted = 0; /* wifi.conf asked us to copy creds to mtd5 */
+static int persist_force = 0;  /* rewrite even if the block already matches */
+
+/* Param partition (mtd5, "param") credential layout, from app_boot:
+ *   base + 0    = 1                 (configured flag)
+ *   base + 1    = SSID  [128 bytes]
+ *   base + 129  = PSK   [128 bytes]
+ *   base + 257  = 1                 (second flag)
+ * Only the 4 KiB erase block holding this region is rewritten. */
+#define PARAM_BASE   1024
+#define PARAM_BLKSZ  4096
+#define MEMERASE     0x40084d02
 
 /* --- WiFi credentials -------------------------------------------------
  * Sources, in priority order:
@@ -294,8 +306,11 @@ static int sd_creds(char *ssid, char *psk)
     long fd = sys3(NR_open, (long)"/tmp/sdcard/wifi.conf", 0, 0);
     char line[160];
     int n = 0, have_s = 0;
+    persist_wanted = 0;
+    persist_force = 0;
     if (fd < 0) return 0;
-    ssid[0] = 0; psk[0] = 0;
+    memset(ssid, 0, 64);
+    memset(psk, 0, 64);
     for (;;) {
         char c;
         long r = sys3(NR_read, fd, (long)&c, 1);
@@ -308,6 +323,18 @@ static int sd_creds(char *ssid, char *psk)
                 char *val = 0, *dst = 0;
                 if (end - i >= 5 && ci_eq(line + i, "ssid=", 5)) { val = line + i + 5; dst = ssid; }
                 else if (end - i >= 4 && ci_eq(line + i, "psk=", 4)) { val = line + i + 4; dst = psk; }
+                else if (end - i >= 8 && ci_eq(line + i, "persist=", 8)) {
+                    /* persist=1 asks us to copy these credentials into the
+                     * param partition so the SD card can be removed. */
+                    char *v = line + i + 8;
+                    while (*v == ' ' || *v == '\t') v++;
+                    if (*v == '1' || *v == 'y' || *v == 'Y' || *v == 't' || *v == 'T')
+                        persist_wanted = 1;
+                    else if (*v == 'f' || *v == 'F') {
+                        persist_wanted = 1;
+                        persist_force = 1;
+                    }
+                }
                 if (val) {
                     int k = 0, j = 0;
                     while (val[k] == ' ' || val[k] == '\t') k++;
@@ -442,6 +469,92 @@ static void summary(void)
     (void)i;
 }
 
+/* Copy credentials into the param partition so the SD card can be removed.
+ * Opt-in only (wifi.conf line "persist=1"). Rewrites just the 4 KiB erase
+ * block that holds the credentials, byte for byte identical apart from those
+ * fields, then reads it back to verify. Skips the write entirely when the
+ * block already holds the requested credentials (no needless erase/wear).
+ * NOTE: the param partition also holds SN/MAC; we never touch those fields,
+ * which is why the whole block is read first and written back unmodified
+ * except for the credential bytes. */
+static int persist_to_mtd5(const char *ssid, const char *psk)
+{
+    static unsigned char blk[PARAM_BLKSZ];
+    static unsigned char chk[PARAM_BLKSZ];
+    unsigned int ei[2];
+    long fd;
+    int i, same = 1;
+
+    fd = sys3(NR_open, (long)"/dev/mtd5", 0, 0);   /* O_RDONLY for compare */
+    if (fd < 0) { out("persist: cannot open /dev/mtd5\n"); return -1; }
+    sys3(NR_lseek, fd, 0, 0);
+    if (sys3(NR_read, fd, (long)blk, PARAM_BLKSZ) != PARAM_BLKSZ) {
+        out("persist: cannot read param block\n");
+        sys3(NR_close, fd, 0, 0);
+        return -2;
+    }
+    sys3(NR_close, fd, 0, 0);
+
+    if (blk[PARAM_BASE] != 1 || blk[PARAM_BASE + 257] != 1) same = 0;
+    /* compare against the 64-byte credential buffers (fully zeroed by the
+     * loaders); the remaining bytes of each 128-byte field must be zero */
+    for (i = 0; same && i < 64; i++)
+        if (blk[PARAM_BASE + 1 + i] != (unsigned char)ssid[i]) same = 0;
+    for (i = 64; same && i < 128; i++)
+        if (blk[PARAM_BASE + 1 + i] != 0) same = 0;
+    for (i = 0; same && i < 64; i++)
+        if (blk[PARAM_BASE + 129 + i] != (unsigned char)psk[i]) same = 0;
+    for (i = 64; same && i < 128; i++)
+        if (blk[PARAM_BASE + 129 + i] != 0) same = 0;
+    if (same && !persist_force) {
+        out("persist: mtd5 already holds these credentials, skipping write\n");
+        return 0;
+    }
+
+    /* patch the credentials into the copy of the block */
+    blk[PARAM_BASE] = 1;
+    memset(blk + PARAM_BASE + 1, 0, 128);
+    for (i = 0; i < 127 && ssid[i]; i++) blk[PARAM_BASE + 1 + i] = (unsigned char)ssid[i];
+    memset(blk + PARAM_BASE + 129, 0, 128);
+    for (i = 0; i < 127 && psk[i]; i++) blk[PARAM_BASE + 129 + i] = (unsigned char)psk[i];
+    blk[PARAM_BASE + 257] = 1;
+
+    fd = sys3(NR_open, (long)"/dev/mtd5", 2, 0);   /* O_RDWR */
+    if (fd < 0) { out("persist: cannot open /dev/mtd5 for write\n"); return -3; }
+    ei[0] = 0; ei[1] = PARAM_BLKSZ;
+    if (sys3(NR_ioctl, fd, MEMERASE, (long)ei) != 0) {
+        out("persist: MEMERASE failed\n");
+        sys3(NR_close, fd, 0, 0);
+        return -4;
+    }
+    sys3(NR_lseek, fd, 0, 0);
+    if (sys3(NR_write, fd, (long)blk, PARAM_BLKSZ) != PARAM_BLKSZ) {
+        out("persist: write failed\n");
+        sys3(NR_close, fd, 0, 0);
+        return -5;
+    }
+    sys3(NR_close, fd, 0, 0);
+
+    /* read back and verify */
+    fd = sys3(NR_open, (long)"/dev/mtd5", 0, 0);
+    if (fd < 0) { out("persist: verify open failed\n"); return -6; }
+    sys3(NR_lseek, fd, 0, 0);
+    if (sys3(NR_read, fd, (long)chk, PARAM_BLKSZ) != PARAM_BLKSZ) {
+        out("persist: verify read failed\n");
+        sys3(NR_close, fd, 0, 0);
+        return -7;
+    }
+    sys3(NR_close, fd, 0, 0);
+    for (i = 0; i < PARAM_BLKSZ; i++) {
+        if (chk[i] != blk[i]) {
+            out("persist: VERIFY MISMATCH at "); outnum(i); out("\n");
+            return -8;
+        }
+    }
+    out("persist: credentials written to /dev/mtd5 and verified\n");
+    return 0;
+}
+
 /* Read the current credentials and ask the MCU to (re)connect. Called at
  * boot and on every recovery attempt, so a wifi.conf that shows up later
  * (late SD mount, card inserted, or edited in place) is picked up. */
@@ -464,6 +577,9 @@ static void wifi_connect_now(void)
         send_cmd(0x60, pl, 129);
         creds_valid = 1;
         memcpy(creds_pl, pl, 129);
+        /* opt-in: copy SD credentials into the param partition so the card
+         * can be taken out afterwards. Never runs for mtd5-sourced creds. */
+        if (src == 1 && persist_wanted) persist_to_mtd5(ssid, psk);
     }
 }
 

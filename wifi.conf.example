@@ -2,3 +2,9 @@
 # Lines are key=value, case-insensitive keys, '#' comments allowed.
 ssid=YourNetworkName
 psk=YourPassword
+
+# Optional: copy these credentials into the camera's param partition
+# (/dev/mtd5) so the SD card can be removed afterwards. This writes raw
+# flash, so it is opt-in; without this line the card must stay inserted.
+# Use "persist=force" to rewrite even when the partition already matches.
+#persist=1

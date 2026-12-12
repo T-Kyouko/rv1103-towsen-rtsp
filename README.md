@@ -48,7 +48,7 @@ this camera model flashes cleanly. Reverse-engineered format details are in
    **otherwise empty card** — the stock firmware also runs anything it finds
    in `test_shell/`, so don't mix old helper scripts in.
 3. Copy **`BC7telnet.bin`** (in this repo, md5
-   `72789cab6a19a2ca433ae98fa45a6797`) into that folder — i.e. the file
+   `c0ca99920b5025cc77a6e6558987cf8d`) into that folder — i.e. the file
    must end up at `upgrade/BC7telnet.bin`. The file name must start with
    `BC7` — that's what the stock boot script looks for. Verify the md5
    after copying.
@@ -110,6 +110,45 @@ Verified on hardware (BCR2 V10, OTA-flashed image): with `wifi.conf` on the
 card the boot log reports `src=sdcard`, the MCU returns the lease, and
 address/route/DNS are applied; with the file removed the same boot reports
 `src=mtd5`.
+
+### Freeing the SD card: opt-in persistence to the param partition
+
+If the camera will be mounted somewhere you can't easily reach, you can have
+the SD-card credentials copied into the camera's own param partition
+(`/dev/mtd5`) so the card can be taken out afterwards. This is **opt-in** —
+add a line to `wifi.conf`:
+
+```
+ssid=YourNetworkName
+psk=YourPassword
+persist=1        # write these into /dev/mtd5, then the card can be removed
+```
+
+`mcu_heart` then rewrites just the 4 KiB flash block holding the credentials
+and reads it back to verify, logging `persist: credentials written to
+/dev/mtd5 and verified`. Afterwards the camera connects with `src=mtd5` and
+the card is no longer needed. If the partition already holds the same
+credentials it skips the write entirely (`persist: mtd5 already holds these
+credentials, skipping write`), so re-flashing the card doesn't wear the
+flash. `persist=force` rewrites even when the contents match.
+
+Details and caveats, because this touches raw flash:
+
+- Only the credential fields are changed. The block is read first and written
+  back otherwise byte-identical; verification on hardware showed exactly one
+  byte differing (a flag) when the credentials were already in place, so the
+  partition's other contents — **including the camera's SN and MAC** — are
+  preserved.
+- The param partition has no journal. A power cut in the middle of the 4 KiB
+  erase/write can leave that block undefined. That is the reason this is
+  opt-in rather than automatic, and why it matters if the camera is out of
+  reach.
+- The layout (`base + 0` flag, `+1` SSID 128 B, `+129` PSK 128 B, `+257`
+  flag) comes from the stock `app_boot` binary; stock firmware also keeps a
+  checksum/other state in the same block, so after persisting from this
+  firmware a return to stock provisioning may need the app to re-save WiFi.
+- Remove the `persist=` line once done, or leave it — with matching
+  credentials the write is skipped either way.
 
 The vendor app cannot provision a camera running this firmware (it expects
 the stock firmware's services), so **this SD-card file is the way to change
@@ -222,7 +261,7 @@ Sources for everything that differs from stock live in `custom-firmware/`:
 | File | What |
 |------|------|
 | `rcS` | Replacement init (install as `/etc/init.d/rcS` in the EROFS rootfs) |
-| `mcu_heart.c` | Freestanding (no libc) heartbeat + WiFi bring-up daemon |
+| `mcu_heart.c` | Freestanding (no libc) heartbeat + WiFi bring-up daemon (self-heal, optional credential persistence) |
 | `rtspd.c` | RTSP server (musl static build) |
 | `fw.py` | Inspect/repack the 16 MiB image (FIT patching, self-verifying) |
 | `make_ota.py` | Pack an OTA update file (`BC7*.bin`) from a full firmware image |
