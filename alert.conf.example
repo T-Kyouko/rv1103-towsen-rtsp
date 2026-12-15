@@ -12,9 +12,37 @@
 # Gotify (self-hosted): webhook=http://your-host:8080/message?token=...
 
 # --- email via LAN SMTP relay ---
+# Full example (uncomment and edit):
 # email=you@example.com
 # smtp=192.168.1.50
 # from=camera@local
+#
+# The smtp host must be a relay that accepts mail from your LAN with no
+# authentication/TLS (e.g. postfix on your workstation listening on the
+# LAN, Postfixadmin, or a router/ISP relay that allows LAN submission).
+# Gmail/Outlook/etc. will NOT work directly from the camera.
+#
+# --- SMS via carrier email-to-SMS gateway ---
+# Same three lines, but the recipient is your mobile number at your
+# carrier's gateway domain, e.g.:
+# email=15551234567@tmomail.net        (T-Mobile example)
+# email=15551234567@msg.telus.com      (Telus example)
+# smtp=192.168.1.50
+# from=camera@local
+# Message = subject + body, truncated by the carrier (~160 chars).
+# NOTE: several US carriers have shut down their email gateways
+# (notably Verizon vtext.com and AT&T txt.att.net); check yours still
+# accepts mail before relying on it. The webhook path below (receiver
+# script/HA calling Twilio etc. over HTTPS from a PC) always works.
+#
+# --- SMS/push via webhook receiver (recommended) ---
+# webhook=http://192.168.1.50:8123/api/webhook/camera
+# alertd POSTs JSON like:
+# {"event":"battery_low","subject":"Camera battery low",
+#  "body":"Battery low: 2980 mV (~19%), discharging.",
+#  "camera":"BCR2-V10","uptime_s":12345}
+# Point that at Home Assistant (webhook trigger -> Twilio/notify) or a
+# 10-line Python receiver on any LAN host that calls your SMS API.
 
 # --- built-in speaker tones (always available, no network needed) ---
 # speak=0 disables ALL tones. Per-event: speak_person / speak_battery /
