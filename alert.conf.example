@@ -44,11 +44,14 @@
 # Point that at Home Assistant (webhook trigger -> Twilio/notify) or a
 # 10-line Python receiver on any LAN host that calls your SMS API.
 
-# --- built-in speaker tones (always available, no network needed) ---
-# speak=0 disables ALL tones. Per-event: speak_person / speak_battery /
-# speak_sd / speak_boot (default 1 each). Unusually busy scenes may want
-# speak_person=0 (person events still sent to webhook/email, silently).
-speak=1
+# --- built-in speaker tones ---
+# WARNING: speaker playback currently BREAKS the video feed. The
+# AO_START alertd sends makes app_media write its sensor ROI sysfs;
+# with our parameters the feed dies seconds later and stays dead until
+# reboot (verified 2026-12-14). Leave speak=0 (the default) until
+# mortsp-compatible AO_START parameters are found. Per-event keys exist
+# (speak_person / speak_battery / speak_sd / speak_boot) for that future.
+speak=0
 speak_person=0
 vol=60
 

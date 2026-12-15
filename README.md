@@ -287,11 +287,14 @@ the SD card root (see `alert.conf.example`):
   Gmail. SMS works through your carrier's email-to-SMS gateway address
   used as the recipient, or by having the webhook receiver call your
   SMS/push service of choice.
-- **Speaker tones** — out of the box (no config needed) alerts play
-  distinct beep patterns through the camera speaker via `app_media`'s
-  audio-output IPC (there is no TTS engine on the camera): battery-low =
-  triple beep, SD problem = double beep, person = single beep, boot =
-  short beep. Set the master `speak=0` to disable all tones, or per-event keys (`speak_person=0` is a good default for a driveway camera — person events still go to webhook/email, just silently; `speak_battery`, `speak_sd`, `speak_boot` similarly). `person_cooldown=<seconds>` rate-limits person alerts (default 60).
+- **Speaker tones** — ⚠️ currently **disabled by default**: the
+  audio-output start (`AO_START`) alertd sends writes app_media's sensor
+  ROI sysfs with the args we use, which kills the video feed ~17 s after
+  boot (verified 2026-12-14; even stock mortsp then gets no video; only a
+  reboot with tones off recovers). Webhook/email are unaffected. The tone
+  patterns / per-event keys (`speak_person`, `speak_battery`, `speak_sd`,
+  `speak_boot`, `person_cooldown`) remain in the config, but leave
+  `speak=0` until mortsp-compatible AO_START parameters are found.
 
 Events: `boot`, `battery_low` (≤ ~23% while discharging, repeats 6-hourly)
 + `battery_ok` recovery, `sd_low` (<5% free), `sd_absent`, `person`

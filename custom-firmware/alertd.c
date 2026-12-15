@@ -15,6 +15,7 @@
  *   smtp=192.168.1.50            (optional :port, default 25)
  *   from=camera@local             (optional)
  *   speak=1  vol=60               (speaker tones; vol 0..100-ish)
+ *                              DEFAULT OFF (see speak_tone warning)
  *   ping=300                      (heartbeat webhook every N s, 0=off)
  *   person_alert=1 sd_alert=1 battery_alert=1
  * With no config at all it still runs and plays speaker tones; network
@@ -44,7 +45,7 @@ static char CFG_WEBHOOK[256] = "";
 static char CFG_EMAIL[128] = "";
 static char CFG_SMTP[128] = "";
 static char CFG_FROM[128] = "camera@local";
-static int CFG_SPEAK = 1, CFG_VOL = 60, CFG_PING = 300;
+static int CFG_SPEAK = 0, CFG_VOL = 60, CFG_PING = 300; /* tones default OFF: AO_START currently kills the video feed (see speak_tone) */
 static int CFG_PERSON = 1, CFG_SD = 1, CFG_BATT = 1, CFG_LOADED = 0;
 static int CFG_SPK_PERSON = 1, CFG_SPK_BATT = 1, CFG_SPK_SD = 1, CFG_SPK_BOOT = 1;
 static int CFG_PERSON_CD = 60;
@@ -101,7 +102,7 @@ static void load_config(void)
     CFG_WEBHOOK[0] = CFG_EMAIL[0] = CFG_SMTP[0] = 0;
     CFG_FROM[0] = 0;
     strcpy(CFG_FROM, "camera@local");
-    CFG_SPEAK = 1; CFG_VOL = 60; CFG_PING = 300;
+    CFG_SPEAK = 0; CFG_VOL = 60; CFG_PING = 300;
     CFG_PERSON = CFG_SD = CFG_BATT = 1;
     CFG_SPK_PERSON = CFG_SPK_BATT = CFG_SPK_SD = CFG_SPK_BOOT = 1;
     CFG_PERSON_CD = 60;
@@ -293,7 +294,15 @@ static int ipc_send2(int type, int subtype, unsigned a0, unsigned a1,
     return r < 0 ? -1 : 0;
 }
 
-/* one sine burst (PCM16 8kHz mono into app_media's AO pool) */
+/* one sine burst (PCM16 8kHz mono into app_media's AO pool).
+ * WARNING: the AO_START (subtype 0x28) this sends writes the sensor ROI
+ * sysfs (/sys/kernel/cv4003iot/roi_module/data) via FUN_00018ccc in
+ * app_media; with the args we use (arg0=0, arg1=3) app_media's video
+ * feed dies ~instantly and stays dead across app_media restarts until
+ * reboot (verified 2026-12-14: feed dead ~17s after boot = alertd boot
+ * tone; mortsp also gets no video; speak=0 boots are healthy). mortsp
+ * presumably sends different AO_START args. Until those are found,
+ * tones are disabled by default (speak=1 re-enables at your peril). */
 static void speak_tone(int freq_hz, int dur_ms)
 {
     if (!CFG_SPEAK) return;
