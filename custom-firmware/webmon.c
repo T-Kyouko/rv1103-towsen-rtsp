@@ -300,6 +300,11 @@ static const char *PAGE =
 "<div class=card style='grid-column:1/-1'><h2>Live video (sub-stream)</h2>"
 "<video id=v muted autoplay playsinline controls></video>"
 "<div class=row><span class=k>mode</span><span class=v id=vmode>starting…</span></div>"
+"<div class=row><span class=k>camera</span><span class=v>"
+"<button onclick=\"window.open('/snapshot.jpg')\">Snapshot</button> "
+"<button onclick=\"fetch('/api/ir?mode=day')\">IR Day</button> "
+"<button onclick=\"fetch('/api/ir?mode=night')\">IR Night</button> "
+"<button onclick=\"fetch('/api/ir?mode=wl')\">IR White-Light</button></span></div>"
 "</div>"
 "<div class=card><h2>Battery</h2><div class=big id=batpct>–</div>"
 "<div class=bar id=barbar><i id=barfill style='width:0'></i></div>"
@@ -1189,6 +1194,95 @@ static void serve_static(int fd, const char *body, const char *ctype, const char
     send_all(fd, body, len);
 }
 
+/* ---- app_media IPC over UDP 5002 (0x6868 chunk framing) ----
+ * Message: u32 zero, u16 type=0x1000, u16 subtype, u32 arg0, u32 arg1,
+ * then optional string/data at +16. Subtypes used here:
+ *   6   (0x06) JPEG snapshot: arg string = output path
+ *  0x17 (23)  IR mode: arg0 0=day, 1=night, 2=white-light
+ */
+static void put16(unsigned char *p, unsigned v) { p[0] = v & 0xff; p[1] = (v >> 8) & 0xff; }
+static void put32(unsigned char *p, unsigned v) { p[0] = v & 0xff; p[1] = (v >> 8) & 0xff; p[2] = (v >> 16) & 0xff; p[3] = (v >> 24) & 0xff; }
+
+static int ipc_send(int subtype, unsigned a0, unsigned a1, const char *str)
+{
+    unsigned char msg[512];
+    int mlen = 16;
+    memset(msg, 0, sizeof(msg));
+    put16(msg + 4, 0x1000);
+    put16(msg + 6, (unsigned)subtype);
+    put32(msg + 8, a0);
+    put32(msg + 12, a1);
+    if (str) {
+        int sl = (int)strlen(str) + 1;
+        if (16 + sl > (int)sizeof(msg)) return -1;
+        memcpy(msg + 16, str, sl);
+        mlen = 16 + sl;
+    }
+    unsigned char pkt[16 + 512];
+    memset(pkt, 0, 16);
+    put16(pkt, 0x6868);
+    put32(pkt + 2, 1);            /* seq */
+    put32(pkt + 6, (unsigned)mlen); /* total len */
+    put16(pkt + 10, 1);           /* idx */
+    put16(pkt + 12, 1);           /* cnt */
+    put16(pkt + 14, (unsigned)mlen); /* plen */
+    memcpy(pkt + 16, msg, mlen);
+    int s = socket(AF_INET, SOCK_DGRAM, 0);
+    if (s < 0) return -1;
+    struct sockaddr_in sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sin_family = AF_INET;
+    sa.sin_port = htons(5002);
+    sa.sin_addr.s_addr = htonl(0x7f000001);
+    int r = (int)sendto(s, pkt, 16 + mlen, 0, (struct sockaddr *)&sa, sizeof(sa));
+    close(s);
+    return r < 0 ? -1 : 0;
+}
+
+static void serve_snapshot(int fd)
+{
+    static int ctr;
+    char path[64];
+    snprintf(path, sizeof(path), "/tmp/snap_%d_%d.jpg", (int)getpid(), ctr++);
+    unlink(path);
+    if (ipc_send(6, 0, 0, path) != 0) {
+        serve_static(fd, "snapshot request failed\n", "text/plain", "503 Service Unavailable");
+        return;
+    }
+    struct stat st;
+    int ok = 0;
+    for (int i = 0; i < 60; i++) {
+        if (stat(path, &st) == 0 && st.st_size > 1000) { ok = 1; break; }
+        usleep(50000);
+    }
+    if (!ok) {
+        serve_static(fd, "snapshot timeout\n", "text/plain", "503 Service Unavailable");
+        return;
+    }
+    usleep(100000); /* let the writer finish/flush */
+    if (stat(path, &st) != 0) {
+        serve_static(fd, "snapshot vanished\n", "text/plain", "503 Service Unavailable");
+        return;
+    }
+    int f = open(path, O_RDONLY);
+    if (f < 0) {
+        serve_static(fd, "snapshot unreadable\n", "text/plain", "503 Service Unavailable");
+        return;
+    }
+    char *b = malloc(st.st_size);
+    int len = 0;
+    while (len < (int)st.st_size) {
+        int r = (int)read(f, b + len, (int)st.st_size - len);
+        if (r <= 0) break;
+        len += r;
+    }
+    close(f);
+    unlink(path);
+    send_headers(fd, "200 OK", "image/jpeg", len);
+    send_all(fd, b, len);
+    free(b);
+}
+
 int main(int argc, char **argv)
 {
     (void)argc; (void)argv;
@@ -1246,6 +1340,24 @@ int main(int argc, char **argv)
             }
         } else if (strcmp(path, "/stream.mp4") == 0) {
             serve_stream(fd);
+        } else if (strncmp(path, "/snapshot.jpg", 13) == 0) {
+            serve_snapshot(fd);
+        } else if (strncmp(path, "/api/ir", 7) == 0) {
+            const char *m = strstr(path, "mode=");
+            int mode = -1;
+            const char *name = "?";
+            if (m) {
+                if (strstr(m, "night")) { mode = 1; name = "night"; }
+                else if (strstr(m, "wl")) { mode = 2; name = "wl"; }
+                else if (strstr(m, "day")) { mode = 0; name = "day"; }
+            }
+            if (mode < 0 || ipc_send(0x17, (unsigned)mode, 0, NULL) != 0) {
+                serve_static(fd, "{\"error\":\"bad mode\"}\n", "application/json", "400 Bad Request");
+            } else {
+                char b[64];
+                snprintf(b, sizeof(b), "{\"ir\":\"%s\"}\n", name);
+                serve_static(fd, b, "application/json", "200 OK");
+            }
         } else if (strcmp(path, "/bat.txt") == 0) {
             char b[256];
             if (read_text("/tmp/bat.txt", b, sizeof(b)) < 0) b[0] = 0;

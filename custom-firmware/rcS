@@ -67,6 +67,10 @@ nohup /bin/webmon > /tmp/webmon.log 2>&1 &
 # Minimal ONVIF responder: WS-Discovery (UDP 3702) + SOAP on :80 so camera
 # apps can discover the device and fetch rtsp://<ip>:554/chn[01] URIs.
 nohup /bin/onvifd > /tmp/onvif.log 2>&1 &
+# Rolling SD recorder: 60s fMP4 segments of the sub-stream into
+# /tmp/sdcard/rec/, oldest-first pruning at 70% of the card. Idles quietly
+# when no card is mounted.
+nohup /bin/recorder > /tmp/rec.log 2>&1 &
 
 # SD logger: whenever the SD card is present (automounted at /tmp/sdcard by
 # mdev hotplug), mirror heart.log + dmesg onto it every 10s, plus a boot.log

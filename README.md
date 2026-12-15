@@ -48,7 +48,7 @@ this camera model flashes cleanly. Reverse-engineered format details are in
    **otherwise empty card** — the stock firmware also runs anything it finds
    in `test_shell/`, so don't mix old helper scripts in.
 3. Copy **`BC7telnet.bin`** (in this repo, md5
-   `50502b69333dd67a054a4269b99239c9`) into that folder — i.e. the file
+   `a74af305037d0782946b88f5a16ca0ee`) into that folder — i.e. the file
    must end up at `upgrade/BC7telnet.bin`. The file name must start with
    `BC7` — that's what the stock boot script looks for. Verify the md5
    after copying.
@@ -245,6 +245,8 @@ and no cloud:
 | `/api/status` | the same data as JSON |
 | `/init.mp4`, `/stream.mp4` | fragmented MP4 of the sub-stream, for MSE players |
 | `/bat.txt` | raw MCU status (state, voltage, current, RSSI) |
+| `/snapshot.jpg` | one-shot 640×360 JPEG snapshot from `app_media`'s encoder |
+| `/api/ir?mode=day\|night\|wl` | force IR mode: day (IR-cut in, illuminators off), night, or white-light |
 
 It is deliberately **sub-stream only** (chn1, 640×360 H.264): browsers can't
 play RTSP, so `webmon` muxes the sub-stream into fragmented MP4 and the page
@@ -290,6 +292,24 @@ instead of needing a full RTSP URL typed in:
   root/unknown paths and common aliases (`/stream1`, `subtype=1`, …)
   resolve to the H.264 sub-stream; use `/chn0` explicitly for the HEVC main.
 
+## SD recording
+
+`recorder` (auto-started by `rcS`) records the H.264 sub-stream as rolling
+60-second fMP4 segments (`seg_NNNNNN.mp4`) into `/rec/` on the SD card,
+pruning oldest-first once the folder passes ~70% of the card. It idles
+quietly when no card is mounted, so insert a card sized for a few days of
+sub-stream footage (roughly 5–10 GB/day at 640×360) and it just runs. This
+is a standalone fallback — for vehicles/plates hosts should record the
+main stream, see below.
+
+Practical notes for mounting the camera in a window watching a driveway:
+the PIR is useless through glass, and the IR illuminators reflect off the
+window at night — use the dashboard's **IR Day** button after dark and rely
+on street/porch light (colour picture, no blow-out), or use IR Night only
+in an open doorway/outside. Plate reads need the main stream on a host
+(e.g. Frigate recording `chn0` while detecting on `chn1`); the on-camera
+JPEG snapshot is 640×360 and best used for event thumbnails/alerts.
+
 ## AI Features
 
 Person-detection bounding boxes (the blue rectangle that follows people in
@@ -325,6 +345,7 @@ Sources for everything that differs from stock live in `custom-firmware/`:
 | `rtspd.c` | RTSP server (musl static build) |
 | `webmon.c` | Status dashboard + fMP4/MSE browser video (musl static) |
 | `onvifd.c` | Minimal ONVIF responder: WS-Discovery + SOAP on :80 (musl static) |
+| `recorder.c` | Rolling fMP4 segment recorder to SD (sub-stream, musl static) |
 | `fw.py` | Inspect/repack the 16 MiB image (FIT patching, self-verifying) |
 | `make_ota.py` | Pack an OTA update file (`BC7*.bin`) from a full firmware image |
 
@@ -369,7 +390,7 @@ with `MCU` go to a separate MCU updater — don't use them.
 
 ```
 BC7telnet.bin          # OTA update package (installs the modified firmware)
-custom-firmware/       # rcS, mcu_heart.c, rtspd.c, webmon.c, onvifd.c, fw.py, make_ota.py
+custom-firmware/       # rcS, mcu_heart.c, rtspd.c, webmon.c, onvifd.c, recorder.c, fw.py, make_ota.py
 firmware-extraction/   # CH341A dump + EROFS extraction guide
 persistent-access/     # Legacy SD-card hack (superseded, kept for reference)
 rtsp/                  # Simple HTML viewer for the RTSP streams
