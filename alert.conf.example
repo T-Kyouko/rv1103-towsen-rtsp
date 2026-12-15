@@ -1,0 +1,30 @@
+# alertd configuration - copy to the SD card as alert.conf (card root).
+# The camera has no TLS stack, so webhook/email are plain-text LAN only:
+# point webhook at a LAN service (self-hosted ntfy/Gotify, Home Assistant
+# webhook, or a small script on any LAN host) and smtp at a LAN relay
+# (e.g. postfix on your workstation). SMS works via an email-to-SMS
+# gateway address (number@carrier-domain) as the email recipient, or via
+# the webhook receiver posting to your SMS/push service.
+
+# --- push notifications via HTTP webhook (JSON POST) ---
+# webhook=http://192.168.1.50:8123/api/webhook/camera
+# ntfy (self-hosted):  webhook=http://your-host:8080/camera-alerts
+# Gotify (self-hosted): webhook=http://your-host:8080/message?token=...
+
+# --- email via LAN SMTP relay ---
+# email=you@example.com
+# smtp=192.168.1.50
+# from=camera@local
+
+# --- built-in speaker tones (always available, no network needed) ---
+speak=1
+vol=60
+
+# --- heartbeat ping to the webhook every N seconds (0 = off) ---
+# Lets the receiving service alert YOU if the camera goes silent.
+ping=0
+
+# --- per-event toggles ---
+person_alert=1
+sd_alert=1
+battery_alert=1

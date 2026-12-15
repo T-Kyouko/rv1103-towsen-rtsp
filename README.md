@@ -272,6 +272,32 @@ How it fits together, and the limits found on this hardware:
   dashboard maps voltage linearly (2.7 V = 0%, 4.2 V = 100%) and decodes the
   MCU charge-state bitfield the same way stock `app_boot` does.
 
+## Alerts (email / webhook / speaker)
+
+`alertd` watches the battery, SD card, AI detections and boot state, and
+notifies you over whichever channels you configure in **`alert.conf`** on
+the SD card root (see `alert.conf.example`):
+
+- **HTTP webhook** — JSON POST (`{"event":"battery_low",…}`) to any LAN
+  endpoint: self-hosted ntfy/Gotify, a Home Assistant webhook, or a tiny
+  script on any always-on LAN host. With `ping=300` it also sends a
+  heartbeat, so the receiving service can alert you if the camera dies.
+- **Email** — plain SMTP to a LAN relay (`smtp=…`, `email=…`); no TLS/auth
+  exists on the camera, so point it at a local relay (e.g. postfix), not
+  Gmail. SMS works through your carrier's email-to-SMS gateway address
+  used as the recipient, or by having the webhook receiver call your
+  SMS/push service of choice.
+- **Speaker tones** — out of the box (no config needed) alerts play
+  distinct beep patterns through the camera speaker via `app_media`'s
+  audio-output IPC (there is no TTS engine on the camera): battery-low =
+  triple beep, SD problem = double beep, person = single beep, boot =
+  short beep. Set `speak=0` to disable.
+
+Events: `boot`, `battery_low` (≤ ~23% while discharging, repeats 6-hourly)
++ `battery_ok` recovery, `sd_low` (<5% free), `sd_absent`, `person`
+(AI detection edge), `heartbeat`. Per-event toggles and a volume knob are
+in `alert.conf`; changes are picked up within a minute, no reboot.
+
 ## ONVIF
 
 A minimal ONVIF responder (`custom-firmware/onvifd.c`) runs on port 80 with
@@ -355,7 +381,8 @@ Sources for everything that differs from stock live in `custom-firmware/`:
 | `rtspd.c` | RTSP server (musl static build) |
 | `webmon.c` | Status dashboard + fMP4/MSE browser video (musl static) |
 | `onvifd.c` | Minimal ONVIF responder: WS-Discovery + SOAP on :80 (musl static) |
-| `recorder.c` | Rolling fMP4 segment recorder to SD (sub-stream, musl static) |
+| `recorder.c` | Rolling fMP4 segment recorder to SD (musl static) |
+| `alertd.c` | Battery/SD/person/boot alerts: webhook, email, speaker tones (musl static) |
 | `fw.py` | Inspect/repack the 16 MiB image (FIT patching, self-verifying) |
 | `make_ota.py` | Pack an OTA update file (`BC7*.bin`) from a full firmware image |
 
@@ -400,7 +427,7 @@ with `MCU` go to a separate MCU updater — don't use them.
 
 ```
 BC7telnet.bin          # OTA update package (installs the modified firmware)
-custom-firmware/       # rcS, mcu_heart.c, rtspd.c, webmon.c, onvifd.c, recorder.c, fw.py, make_ota.py
+custom-firmware/       # rcS, mcu_heart.c, rtspd.c, webmon.c, onvifd.c, recorder.c, alertd.c, fw.py, make_ota.py
 firmware-extraction/   # CH341A dump + EROFS extraction guide
 persistent-access/     # Legacy SD-card hack (superseded, kept for reference)
 rtsp/                  # Simple HTML viewer for the RTSP streams

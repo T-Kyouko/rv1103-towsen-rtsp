@@ -71,6 +71,9 @@ nohup /bin/onvifd > /tmp/onvif.log 2>&1 &
 # /tmp/sdcard/rec/, oldest-first pruning at 70% of the card. Idles quietly
 # when no card is mounted.
 nohup /bin/recorder > /tmp/rec.log 2>&1 &
+# Alerting: battery/SD/person/boot -> optional webhook/email (see
+# alert.conf on the SD card) + speaker tones. Tones only by default.
+nohup /bin/alertd > /tmp/alert.log 2>&1 &
 
 # SD logger: whenever the SD card is present (automounted at /tmp/sdcard by
 # mdev hotplug), mirror heart.log + dmesg onto it every 10s, plus a boot.log
@@ -80,6 +83,7 @@ nohup /bin/recorder > /tmp/rec.log 2>&1 &
   echo "sdcard mounted $(date)" >> /tmp/sdcard/boot.log
   while true; do
     cat /tmp/heart.log > /tmp/sdcard/heart.log 2>/dev/null
+    cat /tmp/alert.log > /tmp/sdcard/alert.log 2>/dev/null
     cat /tmp/rtspd.log > /tmp/sdcard/rtspd.log 2>/dev/null
     dmesg > /tmp/sdcard/dmesg.log 2>/dev/null
     echo "$(date) alive" >> /tmp/sdcard/boot.log
