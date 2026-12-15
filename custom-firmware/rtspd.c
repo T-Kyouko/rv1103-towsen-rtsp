@@ -24,6 +24,7 @@
 #include <ctype.h>
 #include <sys/socket.h>
 #include <sys/types.h>
+#include <sys/statvfs.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
 
@@ -285,8 +286,95 @@ static void sps_parse_dims(Channel *c, const uint8_t *sps, int len)
 }
 
 /* ---------------- app_media feed ---------------- */
+/* ---- app_media IPC send (UDP 5002) + AI detection capture ----
+ * While the AI flag is on, app_media sends a 182-byte message per
+ * detection frame on this feed: word0=0, type=0x1000/sub22, count@+8,
+ * then <=10 records x 17B at +12 (type u8, x1,y1,x2,y2 u32 in 640x360).
+ * Type 0 = person (observed). Edge 0->>0 triggers a JPEG snapshot. */
+static void ipc_put16(unsigned char *p, unsigned v) { p[0] = v & 0xff; p[1] = (v >> 8) & 0xff; }
+static void ipc_put32(unsigned char *p, unsigned v) { p[0] = v & 0xff; p[1] = (v >> 8) & 0xff; p[2] = (v >> 16) & 0xff; p[3] = (v >> 24) & 0xff; }
+static int ipc_send(int subtype, unsigned a0, unsigned a1, const char *str)
+{
+    unsigned char msg[512];
+    int mlen = 16;
+    memset(msg, 0, sizeof(msg));
+    ipc_put16(msg + 4, 0x1000);
+    ipc_put16(msg + 6, (unsigned)subtype);
+    ipc_put32(msg + 8, a0);
+    ipc_put32(msg + 12, a1);
+    if (str) {
+        int sl = (int)strlen(str) + 1;
+        if (16 + sl > (int)sizeof(msg)) return -1;
+        memcpy(msg + 16, str, sl);
+        mlen = 16 + sl;
+    }
+    unsigned char pkt[16 + 512];
+    memset(pkt, 0, 16);
+    ipc_put16(pkt, 0x6868);
+    ipc_put32(pkt + 2, 1);
+    ipc_put32(pkt + 6, (unsigned)mlen);
+    ipc_put16(pkt + 10, 1);
+    ipc_put16(pkt + 12, 1);
+    ipc_put16(pkt + 14, (unsigned)mlen);
+    memcpy(pkt + 16, msg, mlen);
+    int s = socket(AF_INET, SOCK_DGRAM, 0);
+    if (s < 0) return -1;
+    struct sockaddr_in sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sin_family = AF_INET;
+    sa.sin_port = htons(5002);
+    sa.sin_addr.s_addr = htonl(0x7f000001);
+    int r = (int)sendto(s, pkt, 16 + mlen, 0, (struct sockaddr *)&sa, sizeof(sa));
+    close(s);
+    return r < 0 ? -1 : 0;
+}
+static double ai_mono_s(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec + ts.tv_nsec / 1e9;
+}
+static void handle_ai(const uint8_t *f)
+{
+    int count = f[8];
+    if (count > 10) count = 10;
+    static int prev_count = 0;
+    static double last_snap = 0;
+    double now = ai_mono_s();
+    FILE *fp = fopen("/tmp/ai_last.txt", "w");
+    if (fp) {
+        fprintf(fp, "ts=%.3f count=%d", now, count);
+        for (int i = 0; i < count; i++) {
+            const uint8_t *r = f + 12 + i * 17;
+            uint32_t x1, y1, x2, y2;
+            memcpy(&x1, r + 1, 4); memcpy(&y1, r + 5, 4);
+            memcpy(&x2, r + 9, 4); memcpy(&y2, r + 13, 4);
+            fprintf(fp, " rec=%d,%u,%u,%u,%u", r[0], x1, y1, x2, y2);
+        }
+        fclose(fp);
+    }
+    if (count != prev_count) LOGF("ai", "objects count=%d", count);
+    if (count > 0 && prev_count == 0 && now - last_snap > 30) {
+        last_snap = now;
+        char path[96];
+        struct statvfs sv;
+        if (statvfs("/tmp/sdcard", &sv) == 0)
+            snprintf(path, sizeof(path), "/tmp/sdcard/ai_%llu.jpg", (unsigned long long)now);
+        else
+            snprintf(path, sizeof(path), "/tmp/ai_snap.jpg");
+        if (ipc_send(6, 0, 0, path) == 0) LOGF("ai", "snapshot -> %s", path);
+    }
+    prev_count = count;
+}
+
 static void dispatch_frame(const uint8_t *f, int len)
 {
+    if (len == 182 && (f[4] | (f[5] << 8)) == 0x1000 && (f[6] | (f[7] << 8)) == 22 &&
+        f[0] == 0 && f[1] == 0 && f[2] == 0 && f[3] == 0) {
+        handle_ai(f);
+        return;
+    }
+    if (len == 222 && (f[6] | (f[7] << 8)) == 46) return; /* AI_START flush, unused */
     if (len < 25) return;
     uint16_t type = f[4] | (f[5] << 8);
     uint16_t chan = f[6] | (f[7] << 8);
@@ -373,6 +461,8 @@ static void *feed_tcp(void *arg)
             close(fd); sleep(1); continue;
         }
         LOGF("feed", "connected app_media tcp:5002");
+        ipc_send(0x14, 0, 0, NULL); /* AI_START: enable per-frame detection msgs */
+        LOGF("feed", "AI_START sent");
         int rcvbuf = 1 << 18;
         setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
         slen = 0; a.have = 0;

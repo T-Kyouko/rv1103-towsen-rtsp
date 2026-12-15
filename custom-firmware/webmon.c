@@ -329,7 +329,8 @@ static const char *PAGE =
 "'current':b.current_ma!=null?b.current_ma+' mA':'–','state':b.state_name||'–',"
 "'raw MCU field':(b.raw_field===null?'–':b.raw_field),'rssi':b.rssi!=null?b.rssi+' dBm':'–'});"
 "rows($('netrows'),d.network);rows($('sysrows'),d.system);"
-"rows($('storows'),d.storage);rows($('heartrows'),d.heartbeat);"
+"rows($('storows'),d.storage);"
+"rows($('heartrows'),Object.assign({},d.heartbeat,d.ai?{'AI objects':d.ai.count>0&&d.ai.age_s>=0&&d.ai.age_s<15?d.ai.count+' (types '+d.ai.types+') · seen '+Math.round(d.ai.age_s)+'s ago':'none'+(d.ai.age_s>=15?' (last '+Math.round(d.ai.age_s)+'s ago)':'')}:{}));"
 "$('procs').textContent=d.processes;"
 "}catch(e){$('up').textContent='offline'}}"
 "setInterval(tick,2000);tick();"
@@ -557,6 +558,32 @@ static int json_status(char *o, int max)
             "\"heartbeat\":{\"credential_source\":\"%s\",\"heartbeat_loops\":%d,"
             "\"mcu_status_events\":%d,\"log_tail\":\"%s\"},",
             esc2, iter, ev22, esc3);
+        n = (int)strlen(o);
+    }
+
+    /* AI detection (written by rtspd from app_media's 182B msgs) */
+    {
+        char ai[512] = "";
+        double ts = 0;
+        int cnt = 0;
+        char types[64] = "";
+        if (read_text("/tmp/ai_last.txt", ai, sizeof(ai)) >= 0) {
+            const char *p = strstr(ai, "ts=");
+            if (p) ts = atof(p + 3);
+            p = strstr(ai, "count=");
+            if (p) cnt = atoi(p + 6);
+            const char *r = ai;
+            int tn = 0;
+            while ((r = strstr(r, "rec=")) != NULL && tn < (int)sizeof(types) - 8) {
+                int t = atoi(r + 4);
+                tn += snprintf(types + tn, sizeof(types) - tn, "%s%d", tn ? "," : "", t);
+                r += 4;
+            }
+        }
+        double age = ts > 0 ? uptime_sec() - ts : -1;
+        if (age < 0) age = -1;
+        n += snprintf(o + n, max - n,
+            "\"ai\":{\"count\":%d,\"age_s\":%.1f,\"types\":\"%s\"},", cnt, age, types);
         n = (int)strlen(o);
     }
 

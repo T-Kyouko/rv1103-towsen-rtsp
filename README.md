@@ -319,6 +319,16 @@ embedded inside `app_media`. Our earlier conclusion that AI was broken
 because model files were "missing/corrupt" was wrong. Details:
 [`findings/ai-features.md`](findings/ai-features.md).
 
+The detection *metadata* is now exposed too. `rtspd` enables `app_media`'s
+AI reporting (IPC `AI_START`) and captures the per-frame detection messages
+app_media sends on its internal feed: object count, class type and box
+coordinates (640×360 space) about every 266 ms while something is in frame.
+It publishes the latest sighting to the dashboard/`/api/status`
+(`"ai":{"count":…,"age_s":…,"types":…}` — type **0 = person**; types 1 and 3
+exist for other RockIVA classes, likely vehicles, not yet mapped) and
+auto-saves a JPEG snapshot when a scene goes from empty to occupied
+(`/ai_<time>.jpg` on the SD card, throttled to one per 30 s).
+
 ## Legacy method: SD-card test_shell scripts (no flash modification)
 
 `persistent-access/` contains the original approach: SD-card scripts run at
