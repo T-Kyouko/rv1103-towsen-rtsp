@@ -27,6 +27,7 @@
 #include <sys/socket.h>
 #include <sys/ioctl.h>
 #include <sys/utsname.h>
+#include <dirent.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <arpa/inet.h>
@@ -224,15 +225,49 @@ static int sd_usage(unsigned long long *total, unsigned long long *freeb, int *m
 
 static int count_procs(char *names, int max)
 {
-    FILE *f = popen("ps -o comm 2>/dev/null | tail -n +2 | sort | uniq -c | sort -rn | head -14", "r");
-    int n = 0;
+    /* BusyBox ps has no -o option, so tally /proc/[pid]/comm directly. */
+    struct { char name[32]; int n; } tally[128];
+    int nt = 0, n = 0;
+    DIR *d;
+    struct dirent *e;
     names[0] = 0;
-    if (!f) return 0;
-    n = (int)fread(names, 1, max - 1, f);
-    pclose(f);
-    if (n < 0) n = 0;
-    names[n] = 0;
-    for (int i = 0; i < n; i++) if (names[i] == '\n') names[i] = ',';
+    d = opendir("/proc");
+    if (!d) return 0;
+    while ((e = readdir(d)) != NULL) {
+        char path[64], comm[32];
+        int i;
+        if (e->d_name[0] < '0' || e->d_name[0] > '9') continue;
+        snprintf(path, sizeof(path), "/proc/%s/comm", e->d_name);
+        if (read_line(path, comm, sizeof(comm)) != 0 || !comm[0]) continue;
+        for (i = 0; i < nt; i++) if (strcmp(tally[i].name, comm) == 0) break;
+        if (i == nt) {
+            if (nt >= 128) continue;
+            snprintf(tally[nt].name, sizeof(tally[nt].name), "%s", comm);
+            tally[nt].n = 1;
+            nt++;
+        } else {
+            tally[i].n++;
+        }
+    }
+    closedir(d);
+    for (int i = 0; i < nt; i++) {
+        int best = i;
+        for (int j = i + 1; j < nt; j++) if (tally[j].n > tally[best].n) best = j;
+        if (best != i) {
+            char name[32]; int c = tally[i].n;
+            snprintf(name, sizeof(name), "%s", tally[i].name);
+            snprintf(tally[i].name, sizeof(tally[i].name), "%s", tally[best].name);
+            tally[i].n = tally[best].n;
+            snprintf(tally[best].name, sizeof(tally[best].name), "%s", name);
+            tally[best].n = c;
+        }
+    }
+    for (int i = 0; i < nt && n < max - 1; i++) {
+        int r = snprintf(names + n, max - n, "%s x%d, ", tally[i].name, tally[i].n);
+        if (r < 0) break;
+        n += r < max - n ? r : max - n - 1;
+    }
+    while (n > 0 && (names[n - 1] == ' ' || names[n - 1] == ',')) names[--n] = 0;
     return n;
 }
 
@@ -281,7 +316,7 @@ static const char *PAGE =
 "`<div class=row><span class=k>${k}</span><span class='v ${v==='yes'?'ok':v==='no'?'err':''}'>${v}</span></div>`).join('')}"
 "async function tick(){try{const r=await fetch('/api/status');const d=await r.json();if(d.video&&d.video.codec)window.__codec=d.video.codec;"
 "$('up').textContent='up '+d.system.uptime_human;"
-"const b=d.battery,p=b.battery.percent_est;"
+"const b=d.battery||{},p=(b.percent_est==null||b.percent_est<0)?null:b.percent_est;"
 "$('batpct').textContent=(p==null?'–':p+'%')+'  '+(b.state_name||'');"
 "$('barfill').style.width=(p==null?0:p)+'%';"
 "$('barbar').className='bar '+((p!=null&&p<15)?'bad':(p!=null&&p<35)?'warn':'');"
@@ -299,11 +334,16 @@ static const char *PAGE =
 "if(!window.MediaSource){$('vmode').textContent='browser lacks MediaSource';return}"
 "const ms=new MediaSource();$('v').src=URL.createObjectURL(ms);"
 "ms.addEventListener('sourceopen',async()=>{"
-"const codec='video/mp4; codecs=\"avc1.42E01E\"';"
+"let codec=window.__codec||'';if(!codec){try{const sd=await fetch('/api/status').then(r=>r.json());codec=(sd.video&&sd.video.codec)||'';}catch(e){}}"
+"codec='video/mp4; codecs=\"'+(codec||'avc1.641028')+'\"';"
 "if(!MediaSource.isTypeSupported(codec)){$('vmode').textContent='codec unsupported: '+codec;return}"
 "sb=ms.addSourceBuffer(codec);"
+"let lastTrim=0;setInterval(()=>{if(sb.updating)return;try{const v=$('v');if(v.seeking||!sb.buffered.length)return;"
+"const end=sb.buffered.end(sb.buffered.length-1),lat=end-v.currentTime;"
+"if(lat>3&&performance.now()-lastTrim>4000){lastTrim=performance.now();v.currentTime=Math.max(0,end-1.5);}"
+"if(v.currentTime>45)sb.remove(0,v.currentTime-30);}catch(e){}},1000);"
 "const app=async b=>{if(sb.updating)await new Promise(r=>sb.addEventListener('updateend',r,{once:true}));"
-"try{sb.appendBuffer(b)}catch(e){}};"
+"try{sb.appendBuffer(b)}catch(e){$('vmode').textContent='append error: '+e.message;throw e}};"
 "await app(mi);"
 "const res=await fetch('/stream.mp4');const rd=res.body.getReader();"
 "let buf=new Uint8Array(0);"
@@ -381,29 +421,31 @@ static int json_status(char *o, int max)
         const char *sname = "unknown";
         int state = -1, vbat = 0, curr = 0, rssi = 0, rawi = 0, have = 0;
         if (kv_get("/tmp/bat.txt", "state", st, sizeof(st)) == 0) {
-            state = atoi(st);
+            /* /tmp/bat.txt holds the MCU's raw wifi_state bitfield. Stock
+             * app_boot (FUN_00039d50) computes the displayed state from
+             * bits 0..2: default 1=use; bit1=0,bit0=1 -> 2=charging;
+             * bit1=1,bit0=0 -> 3=charged; bit1=1,bit0=1,bit2=0 -> 1=use. */
+            int rawstate = atoi(st);
+            int b0 = rawstate & 1, b1 = (rawstate >> 1) & 1, b2 = (rawstate >> 2) & 1;
             have = 1;
+            state = 1;
+            if (!b1 && b0) state = 2;
+            else if (b1 && !b0) state = 3;
+            else if (b1 && b0 && !b2) state = 1;
             sname = state == 1 ? "discharging" : state == 2 ? "charging" :
-                    state == 3 ? "charged / external power" : "unknown";
+                    "charged / external power";
         }
         if (kv_get("/tmp/bat.txt", "vbat_mv", vb, sizeof(vb)) == 0) vbat = atoi(vb);
         if (kv_get("/tmp/bat.txt", "curr", cu, sizeof(cu)) == 0) curr = atoi(cu);
         if (kv_get("/tmp/bat.txt", "rssi", rs, sizeof(rs)) == 0) rssi = atoi(rs);
         if (kv_get("/tmp/bat.txt", "bat_raw", raw, sizeof(raw)) == 0) rawi = atoi(raw);
-        /* rough Li-ion estimate from voltage; the MCU itself sends no % */
+        /* Voltage-as-percentage estimate: the MCU sends no %, so map the
+         * normal 1S Li-ion range linearly: 2.70 V = 0%, 4.20 V = 100%. */
         int pct = -1;
-        if (vbat > 2500 && vbat < 4500) {
-            static const int mv[] = { 3300, 3450, 3600, 3700, 3750, 3850, 3950, 4050, 4200 };
-            static const int pc[] = {    0,   10,   25,   40,   50,   65,   80,   92,  100 };
-            pct = 0;
-            for (int i = 1; i < 9; i++) {
-                if (vbat <= mv[i]) {
-                    int span = mv[i] - mv[i-1];
-                    pct = pc[i-1] + (vbat - mv[i-1]) * (pc[i] - pc[i-1]) / span;
-                    break;
-                }
-                pct = 100;
-            }
+        if (vbat > 0) {
+            pct = (vbat - 2700) * 100 / 1500;
+            if (pct < 0) pct = 0;
+            if (pct > 100) pct = 100;
         }
         n += snprintf(o + n, max - n,
             "\"battery\":{\"have_data\":%s,\"percent_est\":%d,\"voltage_mv\":%d,"
@@ -883,12 +925,12 @@ static int rtsp_get_params(unsigned char *sps, int *sps_len,
                            unsigned char *pps, int *pps_len)
 {
     char req[256], resp[8192];
-    int fd = tcp_connect_port(8554);
+    int fd = tcp_connect_port(554);
     if (fd < 0) return -1;
     struct timeval tv = { 4, 0 };
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     snprintf(req, sizeof(req),
-             "DESCRIBE rtsp://127.0.0.1:8554/chn1 RTSP/1.0\r\nCSeq: 1\r\n"
+             "DESCRIBE rtsp://127.0.0.1:554/chn1 RTSP/1.0\r\nCSeq: 1\r\n"
              "Accept: application/sdp\r\nUser-Agent: webmon\r\n\r\n");
     if (send_all(fd, req, (int)strlen(req)) != 0) { close(fd); return -1; }
     if (rtsp_read_response(fd, resp, sizeof(resp)) < 0) { close(fd); return -1; }
@@ -941,7 +983,9 @@ static void serve_stream(int fd)
     int sps_len = 0, pps_len = 0;
     unsigned char *au = malloc(512 << 10);   /* this box has ~23MB RAM */
     int au_len = 0;
-    unsigned long long au_ts = 0, prev_ts = 0;
+    unsigned long long au_ts = 0, prev_ts = 0, base_ts = 0;  /* rebase RTP ts to 0 for MSE */
+    unsigned long long prev_frag_ts = 0, prev_frag_dur = 0;
+    int have_prev_frag = 0;
     unsigned seq = 1;
     int key_pending = 0, session = 0, started = 0;
     Buf frag = { 0 };
@@ -952,14 +996,14 @@ static void serve_stream(int fd)
         return;
     }
 
-    int in = tcp_connect_port(8554);
+    int in = tcp_connect_port(554);
     if (in < 0) { fprintf(stderr, "stream: rtsp connect failed\n"); return; }
     struct timeval tv = { 10, 0 };
     setsockopt(in, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 
     /* SETUP (interleaved TCP) */
     snprintf(req, sizeof(req),
-             "SETUP rtsp://127.0.0.1:8554/chn1 RTSP/1.0\r\nCSeq: 2\r\n"
+             "SETUP rtsp://127.0.0.1:554/chn1 RTSP/1.0\r\nCSeq: 2\r\n"
              "Transport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n\r\n");
     if (send_all(in, req, (int)strlen(req)) != 0) { close(in); return; }
     if (rtsp_read_response(in, resp, sizeof(resp)) < 0) { close(in); return; }
@@ -970,7 +1014,7 @@ static void serve_stream(int fd)
     if (session == 0) { fprintf(stderr, "stream: no session\n"); close(in); return; }
 
     snprintf(req, sizeof(req),
-             "PLAY rtsp://127.0.0.1:8554/chn1 RTSP/1.0\r\nCSeq: 3\r\n"
+             "PLAY rtsp://127.0.0.1:554/chn1 RTSP/1.0\r\nCSeq: 3\r\n"
              "Session: %d\r\nRange: npt=0.000-\r\n\r\n", session);
     if (send_all(in, req, (int)strlen(req)) != 0) { close(in); return; }
     if (rtsp_read_response(in, resp, sizeof(resp)) < 0) { close(in); return; }
@@ -1069,9 +1113,27 @@ done_au:
                         unsigned long long dur = (prev_ts && au_ts > prev_ts) ? au_ts - prev_ts : 6000;
                         if (dur > 90000) dur = 6000;
                         prev_ts = au_ts;
+                        /* RTP timestamps start far from zero (observed first
+                         * tfdt=40929030 @90kHz = 454.8s). MSE then buffers at
+                         * 454s while the player sits at 0 -> endless spinner.
+                         * Rebase this session so the first frame is at 0. */
+                        if (!base_ts) base_ts = au_ts;
+                        unsigned long long frag_ts = au_ts >= base_ts
+                            ? au_ts - base_ts
+                            : au_ts + (1ULL << 32) - base_ts;  /* 32-bit RTP wrap */
+                        /* Compress timeline discontinuities (sender jumps to
+                         * a keyframe after lagging, RTP resets): in segment
+                         * mode a tfdt gap permanently inflates MSE latency.
+                         * Keep the timeline continuous instead. */
+                        if (have_prev_frag) {
+                            unsigned long long expect = prev_frag_ts + prev_frag_dur;
+                            if (frag_ts > expect + 9000 || frag_ts < prev_frag_ts)
+                                frag_ts = expect;
+                        }
+                        prev_frag_ts = frag_ts; prev_frag_dur = dur; have_prev_frag = 1;
                         {
                             unsigned olen = 0;
-                            build_fragment(&frag, au, au_len, dur, au_ts, key_pending, seq++, &olen);
+                            build_fragment(&frag, au, au_len, dur, frag_ts, key_pending, seq++, &olen);
                             unsigned char pre[4] = { (unsigned char)(olen >> 24), (unsigned char)(olen >> 16),
                                                      (unsigned char)(olen >> 8), (unsigned char)olen };
                             if (send_all(fd, pre, 4) != 0 || send_all(fd, frag.b, (int)olen) != 0) {

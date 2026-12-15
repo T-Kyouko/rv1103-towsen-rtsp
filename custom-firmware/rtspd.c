@@ -7,7 +7,7 @@
  * header (u16 type 0x1000=video/0x1001=audio, u16 chan 0=main/1=sub,
  * u32 seq, u32 ts_ms, u32 ts_us, u8 keyframe, u24 len) + Annex-B ES.
  *
- * Serves rtsp://<ip>:8554/chn0 (main + audio) and /chn1 (sub + audio),
+ * Serves rtsp://<ip>:554/chn0 (main + audio) and /chn1 (sub + audio),
  * RTP/AVP UDP or interleaved TCP, H.264 (PT96, FU-A) + PCMA (PT8).
  */
 #define _GNU_SOURCE
@@ -27,7 +27,7 @@
 #include <netinet/in.h>
 #include <arpa/inet.h>
 
-#define RTSP_PORT 8554
+#define RTSP_PORT 554            /* standard RTSP port (camera runs as root) */
 #define FEED_TCP_PORT 5002
 #define FEED_UDP_PORT 5001
 #ifndef RTP_MTU
@@ -842,14 +842,24 @@ static void rtsp_send(int fd, const char *resp)
 
 static int uri_chan(const char *uri)
 {
-    /* match only the path portion (after host:port), not the IP */
-    const char *p = uri;
-    const char *slash = strrchr(uri, '/');
-    if (slash) p = slash;
-    if (strstr(p, "chn1") || strstr(p, "sub") || strstr(p, "live1") ||
-        strcmp(p, "/1") == 0 || strncmp(p, "/1/", 3) == 0)
+    /* Explicit main-stream markers win. */
+    if (strstr(uri, "chn0") || strstr(uri, "/stream0") ||
+        strstr(uri, "subtype=0") || strstr(uri, "main"))
+        return 0;
+    /* Sub-stream aliases used by common camera apps / NVR conventions. */
+    if (strstr(uri, "chn1") || strstr(uri, "stream1") ||
+        strstr(uri, "subtype=1") || strstr(uri, "live1") ||
+        strstr(uri, "/sub"))
         return 1;
-    return 0;
+    /* Bare "/1" style paths (path portion after host:port). */
+    const char *scheme = strstr(uri, "://");
+    const char *path = scheme ? strchr(scheme + 3, '/') : strchr(uri, '/');
+    if (path && (strcmp(path, "/1") == 0 || strncmp(path, "/1/", 3) == 0))
+        return 1;
+    /* Default (root or unknown path): serve the H.264 sub-stream. Many
+     * IP+port-only apps cannot specify a path and cannot decode the
+     * HEVC main stream; /chn0 remains available explicitly. */
+    return 1;
 }
 
 static void build_sdp(Session *s, char *out, int outsz)

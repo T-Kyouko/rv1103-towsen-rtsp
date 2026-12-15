@@ -28,8 +28,8 @@ a CH341A programmer.
 | Feature | Status |
 |---------|--------|
 | Root shell via telnet (port 23) | ✅ |
-| RTSP main stream (HEVC/H.265, 2560×1440 + audio) | ✅ `rtsp://<ip>:8554/chn0` |
-| RTSP sub stream (AVC/H.264, 640×360 + audio) | ✅ `rtsp://<ip>:8554/chn1` |
+| RTSP main stream (HEVC/H.265, 2560×1440 + audio) | ✅ `rtsp://<ip>:554/chn0` |
+| RTSP sub stream (AVC/H.264, 640×360 + audio) | ✅ `rtsp://<ip>:554/chn1` |
 | Persistent across reboots | ✅ modified rootfs in SPI flash |
 | No vendor cloud / `app_*` control binaries | ✅ removed (see below) |
 | AI person detection boxes | ✅ working, drawn by `app_media` (see [AI findings](findings/ai-features.md)) |
@@ -48,7 +48,7 @@ this camera model flashes cleanly. Reverse-engineered format details are in
    **otherwise empty card** — the stock firmware also runs anything it finds
    in `test_shell/`, so don't mix old helper scripts in.
 3. Copy **`BC7telnet.bin`** (in this repo, md5
-   `17a64509ba0013b47dff7e85049048e7`) into that folder — i.e. the file
+   `50502b69333dd67a054a4269b99239c9`) into that folder — i.e. the file
    must end up at `upgrade/BC7telnet.bin`. The file name must start with
    `BC7` — that's what the stock boot script looks for. Verify the md5
    after copying.
@@ -61,7 +61,7 @@ this camera model flashes cleanly. Reverse-engineered format details are in
    modified firmware. During the flash the camera is unreachable; it comes
    back as the custom firmware shortly after.
 6. Connect: `telnet <camera-ip> 23`, or open
-   `rtsp://<camera-ip>:8554/chn1` in VLC. (Measured on BCR2 V10: boot log
+   `rtsp://<camera-ip>:554/chn1` in VLC. (Measured on BCR2 V10: boot log
    started and network was back at ~25–30 s after power-on; telnet and
    RTSP were open then.)
 
@@ -77,10 +77,10 @@ every 10 s by the new firmware. `heart.log` showing `src=mtd5` (or
 and RTSP never open, pull the card and read `boot.log`/`dmesg.log` — that
 is what they are for.
 
-**Before flashing, baseline-check the stock camera:** telnet (23) and
-RTSP (8554) should be closed; the vendor app works. After the OTA they
-should be open, and the vendor app will no longer work (its back-end
-services are gone) — that's expected.
+**Before flashing, baseline-check the stock camera:** telnet (23) should
+be closed; the vendor app works. After the OTA telnet, RTSP (554), the
+web dashboard (8080) and ONVIF (80) should be open, and the vendor app
+will no longer work (its back-end services are gone) — that's expected.
 
 ### WiFi credentials (provisioning after flashing)
 
@@ -227,8 +227,8 @@ Only the rootfs (EROFS) partition differs from stock; everything else in the
 ## RTSP Stream URLs (modified firmware)
 
 ```
-rtsp://<camera-ip>:8554/chn0   # Main stream, HEVC 2560×1440 + audio
-rtsp://<camera-ip>:8554/chn1   # Sub stream, AVC 640×360 + audio
+rtsp://<camera-ip>:554/chn0   # Main stream, HEVC 2560×1440 + audio
+rtsp://<camera-ip>:554/chn1   # Sub stream, AVC 640×360 + audio
 ```
 
 (With the legacy SD-script method below, stock `mortsp` serves the same
@@ -267,7 +267,28 @@ How it fits together, and the limits found on this hardware:
 - Wireless byte counters read 0: the MCU owns the WiFi link, so `iot0`'s
   netdev counters never move. Battery is reported by the MCU as voltage and a
   charge state; there is **no true percentage** in the protocol, so the
-  dashboard's percentage is an estimate from voltage (shown while discharging).
+  dashboard maps voltage linearly (2.7 V = 0%, 4.2 V = 100%) and decodes the
+  MCU charge-state bitfield the same way stock `app_boot` does.
+
+## ONVIF
+
+A minimal ONVIF responder (`custom-firmware/onvifd.c`) runs on port 80 with
+WS-Discovery on UDP 3702, so camera apps can **autodiscover** the camera
+instead of needing a full RTSP URL typed in:
+
+- Discovery (Probe → ProbeMatches) advertises
+  `http://<camera-ip>:80/onvif/device_service`.
+- SOAP services implemented: device info/capabilities/services, media
+  profiles + stream URIs, imaging settings/options, and a notification-free
+  events pull-point. No authentication (the RTSP server has none either).
+- Two profiles are offered, **sub-stream first**: `profile_sub`
+  (H.264 640×360 → `rtsp://<ip>:554/chn1`) and `profile_main`
+  (H.265 2560×1440 → `rtsp://<ip>:554/chn0`). Several apps default to
+  Profiles[0] and cannot decode HEVC, hence the ordering.
+- For manual add in an app: IP `<camera-ip>`, ONVIF port **80**.
+- Plain RTSP clients that only accept IP + port also work on **554**:
+  root/unknown paths and common aliases (`/stream1`, `subtype=1`, …)
+  resolve to the H.264 sub-stream; use `/chn0` explicitly for the HEVC main.
 
 ## AI Features
 
@@ -303,6 +324,7 @@ Sources for everything that differs from stock live in `custom-firmware/`:
 | `mcu_heart.c` | Freestanding (no libc) heartbeat + WiFi bring-up daemon (self-heal, optional credential persistence) |
 | `rtspd.c` | RTSP server (musl static build) |
 | `webmon.c` | Status dashboard + fMP4/MSE browser video (musl static) |
+| `onvifd.c` | Minimal ONVIF responder: WS-Discovery + SOAP on :80 (musl static) |
 | `fw.py` | Inspect/repack the 16 MiB image (FIT patching, self-verifying) |
 | `make_ota.py` | Pack an OTA update file (`BC7*.bin`) from a full firmware image |
 
@@ -347,7 +369,7 @@ with `MCU` go to a separate MCU updater — don't use them.
 
 ```
 BC7telnet.bin          # OTA update package (installs the modified firmware)
-custom-firmware/       # rcS, mcu_heart.c, rtspd.c, webmon.c, fw.py, make_ota.py
+custom-firmware/       # rcS, mcu_heart.c, rtspd.c, webmon.c, onvifd.c, fw.py, make_ota.py
 firmware-extraction/   # CH341A dump + EROFS extraction guide
 persistent-access/     # Legacy SD-card hack (superseded, kept for reference)
 rtsp/                  # Simple HTML viewer for the RTSP streams
