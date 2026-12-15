@@ -291,7 +291,7 @@ the SD card root (see `alert.conf.example`):
   distinct beep patterns through the camera speaker via `app_media`'s
   audio-output IPC (there is no TTS engine on the camera): battery-low =
   triple beep, SD problem = double beep, person = single beep, boot =
-  short beep. Set `speak=0` to disable.
+  short beep. Set the master `speak=0` to disable all tones, or per-event keys (`speak_person=0` is a good default for a driveway camera — person events still go to webhook/email, just silently; `speak_battery`, `speak_sd`, `speak_boot` similarly). `person_cooldown=<seconds>` rate-limits person alerts (default 60).
 
 Events: `boot`, `battery_low` (≤ ~23% while discharging, repeats 6-hourly)
 + `battery_ok` recovery, `sd_low` (<5% free), `sd_absent`, `person`

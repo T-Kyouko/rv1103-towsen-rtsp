@@ -46,6 +46,8 @@ static char CFG_SMTP[128] = "";
 static char CFG_FROM[128] = "camera@local";
 static int CFG_SPEAK = 1, CFG_VOL = 60, CFG_PING = 300;
 static int CFG_PERSON = 1, CFG_SD = 1, CFG_BATT = 1, CFG_LOADED = 0;
+static int CFG_SPK_PERSON = 1, CFG_SPK_BATT = 1, CFG_SPK_SD = 1, CFG_SPK_BOOT = 1;
+static int CFG_PERSON_CD = 60;
 
 static double mono_s(void)
 {
@@ -101,6 +103,8 @@ static void load_config(void)
     strcpy(CFG_FROM, "camera@local");
     CFG_SPEAK = 1; CFG_VOL = 60; CFG_PING = 300;
     CFG_PERSON = CFG_SD = CFG_BATT = 1;
+    CFG_SPK_PERSON = CFG_SPK_BATT = CFG_SPK_SD = CFG_SPK_BOOT = 1;
+    CFG_PERSON_CD = 60;
     if (kv_get(path, "webhook", v, sizeof(v)) == 0) snprintf(CFG_WEBHOOK, sizeof(CFG_WEBHOOK), "%s", v);
     if (kv_get(path, "email", v, sizeof(v)) == 0) snprintf(CFG_EMAIL, sizeof(CFG_EMAIL), "%s", v);
     if (kv_get(path, "smtp", v, sizeof(v)) == 0) snprintf(CFG_SMTP, sizeof(CFG_SMTP), "%s", v);
@@ -111,12 +115,19 @@ static void load_config(void)
     if (kv_get(path, "person_alert", v, sizeof(v)) == 0) CFG_PERSON = atoi(v);
     if (kv_get(path, "sd_alert", v, sizeof(v)) == 0) CFG_SD = atoi(v);
     if (kv_get(path, "battery_alert", v, sizeof(v)) == 0) CFG_BATT = atoi(v);
+    if (kv_get(path, "speak_person", v, sizeof(v)) == 0) CFG_SPK_PERSON = atoi(v);
+    if (kv_get(path, "speak_battery", v, sizeof(v)) == 0) CFG_SPK_BATT = atoi(v);
+    if (kv_get(path, "speak_sd", v, sizeof(v)) == 0) CFG_SPK_SD = atoi(v);
+    if (kv_get(path, "speak_boot", v, sizeof(v)) == 0) CFG_SPK_BOOT = atoi(v);
+    if (kv_get(path, "person_cooldown", v, sizeof(v)) == 0) CFG_PERSON_CD = atoi(v);
     int was = CFG_LOADED;
     CFG_LOADED = 1;
     if (!was)
-        fprintf(stderr, "alertd: config webhook=%s email=%s smtp=%s speak=%d ping=%d\n",
+        fprintf(stderr, "alertd: config webhook=%s email=%s smtp=%s speak=%d (person=%d batt=%d sd=%d boot=%d) ping=%d person_cd=%d\n",
                 CFG_WEBHOOK[0] ? CFG_WEBHOOK : "(off)", CFG_EMAIL[0] ? CFG_EMAIL : "(off)",
-                CFG_SMTP[0] ? CFG_SMTP : "(off)", CFG_SPEAK, CFG_PING);
+                CFG_SMTP[0] ? CFG_SMTP : "(off)", CFG_SPEAK,
+                CFG_SPK_PERSON, CFG_SPK_BATT, CFG_SPK_SD, CFG_SPK_BOOT,
+                CFG_PING, CFG_PERSON_CD);
 }
 
 /* ---------------- small TCP helpers ---------------- */
@@ -308,6 +319,10 @@ static void speak_tone(int freq_hz, int dur_ms)
 static void speak_pattern(const char *event)
 {
     if (!CFG_SPEAK) return;
+    if (strcmp(event, "person") == 0 && !CFG_SPK_PERSON) return;
+    if (strcmp(event, "boot") == 0 && !CFG_SPK_BOOT) return;
+    if ((strcmp(event, "battery_low") == 0 || strcmp(event, "battery_ok") == 0) && !CFG_SPK_BATT) return;
+    if ((strcmp(event, "sd_low") == 0 || strcmp(event, "sd_absent") == 0) && !CFG_SPK_SD) return;
     if (strcmp(event, "battery_low") == 0) {
         for (int i = 0; i < 3; i++) { speak_tone(660, 180); usleep(120 * 1000); }
     } else if (strcmp(event, "person") == 0) {
@@ -435,7 +450,7 @@ int main(void)
             int fresh = (ts > 0 && ts == last_ai_ts_seen && cnt > 0) ||
                         (ts > 0 && mono_s() - ts < 3 && cnt > 0);
             if (ts > last_ai_ts_seen) last_ai_ts_seen = ts;
-            if (fresh && !ai_was_fresh && now - last_person > 60) {
+            if (fresh && !ai_was_fresh && now - last_person > CFG_PERSON_CD) {
                 dispatch_alert("person", "Person detected by camera",
                                "A person/object was detected in the camera's view.");
                 last_person = now;

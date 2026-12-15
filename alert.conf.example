@@ -17,7 +17,11 @@
 # from=camera@local
 
 # --- built-in speaker tones (always available, no network needed) ---
+# speak=0 disables ALL tones. Per-event: speak_person / speak_battery /
+# speak_sd / speak_boot (default 1 each). Unusually busy scenes may want
+# speak_person=0 (person events still sent to webhook/email, silently).
 speak=1
+speak_person=0
 vol=60
 
 # --- heartbeat ping to the webhook every N seconds (0 = off) ---
@@ -26,5 +30,6 @@ ping=0
 
 # --- per-event toggles ---
 person_alert=1
+person_cooldown=300  # min seconds between person alerts
 sd_alert=1
 battery_alert=1
