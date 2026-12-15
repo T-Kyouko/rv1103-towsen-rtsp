@@ -92,8 +92,14 @@ static int iface_ip(const char *name, char *out, int max)
 
 static void camera_ip(char *out, int max)
 {
-    if (iface_ip("iot0", out, max) == 0) return;
-    snprintf(out, max, "192.168.1.50");
+    /* iot0 may not have its DHCP address yet at boot (WiFi via MCU takes
+     * ~10-30s); retry instead of caching an empty/wrong address. No
+     * hardcoded LAN address (scrubbed). */
+    for (int i = 0; i < 60; i++) {
+        if (iface_ip("iot0", out, max) == 0) return;
+        sleep(1);
+    }
+    snprintf(out, max, "");
 }
 
 static void camera_mac(char *out, int max)   /* "04:7e:..." or "" */

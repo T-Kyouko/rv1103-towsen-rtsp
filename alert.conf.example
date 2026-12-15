@@ -7,14 +7,14 @@
 # the webhook receiver posting to your SMS/push service.
 
 # --- push notifications via HTTP webhook (JSON POST) ---
-# webhook=http://192.168.1.50:8123/api/webhook/camera
+# webhook=http://<lan-host>:8123/api/webhook/camera
 # ntfy (self-hosted):  webhook=http://your-host:8080/camera-alerts
 # Gotify (self-hosted): webhook=http://your-host:8080/message?token=...
 
 # --- email via LAN SMTP relay ---
 # Full example (uncomment and edit):
 # email=you@example.com
-# smtp=192.168.1.50
+# smtp=<lan-host>
 # from=camera@local
 #
 # The smtp host must be a relay that accepts mail from your LAN with no
@@ -27,7 +27,7 @@
 # carrier's gateway domain, e.g.:
 # email=15551234567@tmomail.net        (T-Mobile example)
 # email=15551234567@msg.telus.com      (Telus example)
-# smtp=192.168.1.50
+# smtp=<lan-host>
 # from=camera@local
 # Message = subject + body, truncated by the carrier (~160 chars).
 # NOTE: several US carriers have shut down their email gateways
@@ -36,7 +36,7 @@
 # script/HA calling Twilio etc. over HTTPS from a PC) always works.
 #
 # --- SMS/push via webhook receiver (recommended) ---
-# webhook=http://192.168.1.50:8123/api/webhook/camera
+# webhook=http://<lan-host>:8123/api/webhook/camera
 # alertd POSTs JSON like:
 # {"event":"battery_low","subject":"Camera battery low",
 #  "body":"Battery low: 2980 mV (~19%), discharging.",

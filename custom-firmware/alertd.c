@@ -10,9 +10,9 @@
  *     exists on the camera, so alerts are tone patterns)
  *
  * Config: /tmp/sdcard/alert.conf (key=value, # comments), defaults below.
- *   webhook=http://192.168.1.50:8123/api/webhook/camera
+ *   webhook=http://<lan-host>:8123/api/webhook/camera
  *   email=you@example.com
- *   smtp=192.168.1.50            (optional :port, default 25)
+ *   smtp=<lan-host>               (optional :port, default 25)
  *   from=camera@local             (optional)
  *   speak=1  vol=60               (speaker tones; vol 0..100-ish)
  *                              DEFAULT OFF (see speak_tone warning)
