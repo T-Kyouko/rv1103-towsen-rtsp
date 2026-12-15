@@ -83,6 +83,9 @@ nohup /bin/recorder > /tmp/rec.log 2>&1 &
     cat /tmp/rtspd.log > /tmp/sdcard/rtspd.log 2>/dev/null
     dmesg > /tmp/sdcard/dmesg.log 2>/dev/null
     echo "$(date) alive" >> /tmp/sdcard/boot.log
+    # lifecycle: cap boot.log at ~1MB so it cannot grow without bound
+    BL=$(wc -c < /tmp/sdcard/boot.log 2>/dev/null)
+    [ -n "$BL" ] && [ "$BL" -gt 1048576 ] 2>/dev/null && : > /tmp/sdcard/boot.log
     sleep 10
   done
 ) &

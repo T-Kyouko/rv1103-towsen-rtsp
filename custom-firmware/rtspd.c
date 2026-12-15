@@ -25,6 +25,7 @@
 #include <sys/socket.h>
 #include <sys/types.h>
 #include <sys/statvfs.h>
+#include <dirent.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
 
@@ -334,13 +335,44 @@ static double ai_mono_s(void)
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return ts.tv_sec + ts.tv_nsec / 1e9;
 }
+static void prune_ai_snaps(void)
+{
+    /* Lifecycle: cap retained AI snapshots on SD at 200 files. */
+    for (;;) {
+        DIR *d = opendir("/tmp/sdcard");
+        if (!d) break;
+        int cnt = 0;
+        unsigned long long oldest = 0;
+        char oldest_name[64] = "";
+        struct dirent *e;
+        while ((e = readdir(d)) != NULL) {
+            unsigned long long ts;
+            if (sscanf(e->d_name, "ai_%llu.jpg", &ts) == 1) {
+                cnt++;
+                if (!oldest || ts < oldest) { oldest = ts; snprintf(oldest_name, sizeof(oldest_name), "%s", e->d_name); }
+            }
+        }
+        closedir(d);
+        if (cnt <= 200 || !oldest_name[0]) break;
+        char op[128];
+        snprintf(op, sizeof(op), "/tmp/sdcard/%s", oldest_name);
+        LOGF("ai", "prune snapshot %s (%d files)", op, cnt);
+        if (unlink(op) != 0) break;
+    }
+}
+
 static void handle_ai(const uint8_t *f)
 {
     int count = f[8];
     if (count > 10) count = 10;
     static int prev_count = 0;
-    static double last_snap = 0;
+    static double last_snap = 0, last_ai = 0, last_prune = 0;
     double now = ai_mono_s();
+    /* app_media sends nothing when the scene empties: >3s of silence
+     * means occupied->empty, which re-arms the snapshot edge. */
+    if (last_ai && now - last_ai > 3) prev_count = 0;
+    last_ai = now;
+    if (now - last_prune > 60) { last_prune = now; prune_ai_snaps(); }
     FILE *fp = fopen("/tmp/ai_last.txt", "w");
     if (fp) {
         fprintf(fp, "ts=%.3f count=%d", now, count);
@@ -362,7 +394,10 @@ static void handle_ai(const uint8_t *f)
             snprintf(path, sizeof(path), "/tmp/sdcard/ai_%llu.jpg", (unsigned long long)now);
         else
             snprintf(path, sizeof(path), "/tmp/ai_snap.jpg");
-        if (ipc_send(6, 0, 0, path) == 0) LOGF("ai", "snapshot -> %s", path);
+        if (ipc_send(6, 0, 0, path) == 0) {
+            LOGF("ai", "snapshot -> %s", path);
+            if (strncmp(path, "/tmp/sdcard/", 12) == 0) prune_ai_snaps();
+        }
     }
     prev_count = count;
 }

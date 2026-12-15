@@ -296,7 +296,7 @@ instead of needing a full RTSP URL typed in:
 
 `recorder` (auto-started by `rcS`) records the H.264 sub-stream as rolling
 60-second fMP4 segments (`seg_NNNNNN.mp4`) into `/rec/` on the SD card,
-pruning oldest-first once the folder passes ~70% of the card. It idles
+pruning *before* opening each new segment, oldest-first, once the folder passes ~70% of the card (AI event snapshots are likewise capped at 200 files, and the SD boot log at ~1 MB), so the card cannot fill up and stall recording. It idles
 quietly when no card is mounted, so insert a card sized for a few days of
 sub-stream footage (roughly 5–10 GB/day at 640×360) and it just runs. This
 is a standalone fallback — for vehicles/plates hosts should record the

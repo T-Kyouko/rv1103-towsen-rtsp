@@ -479,18 +479,21 @@ static int seg_begin(unsigned long long frag_ts)
     unsigned long long total, maxseq, minseq;
     scan_dir(&total, &maxseq, &minseq);
     seg_seq_cur = maxseq + 1;
+    /* Prune BEFORE opening: on a completely full card fopen may succeed
+     * but the init write fails, and post-open pruning would never run. */
+    prune_old();
     char p[512];
     snprintf(p, sizeof(p), "%s/seg_%06llu.mp4", REC_DIR, seg_seq_cur);
     segf = fopen(p, "wb");
-    if (!segf) { fprintf(stderr, "rec: cannot open %s: %s\n", p, strerror(errno)); return -1; }
+    if (!segf) { fprintf(stderr, "rec: cannot open %s: %s\n", p, strerror(errno)); prune_old(); return -1; }
     if (g_init.n > 0 && fwrite(g_init.b, 1, g_init.n, segf) != (size_t)g_init.n) {
-        fprintf(stderr, "rec: init write failed\n"); fclose(segf); segf = NULL; return -1;
+        fprintf(stderr, "rec: init write failed\n"); fclose(segf); segf = NULL;
+        unlink(p); prune_old(); return -1;
     }
     seg_bytes = (unsigned long long)g_init.n;
     seg_start_ts = frag_ts;
     seg_open = 1;
     fprintf(stderr, "rec: segment %s open (init %dB)\n", p, g_init.n);
-    prune_old();
     return 0;
 }
 
