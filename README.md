@@ -48,7 +48,7 @@ this camera model flashes cleanly. Reverse-engineered format details are in
    **otherwise empty card** — the stock firmware also runs anything it finds
    in `test_shell/`, so don't mix old helper scripts in.
 3. Copy **`BC7telnet.bin`** (in this repo, md5
-   `c879d3db8283d0ee38456313bb4d8ce2`) into that folder — i.e. the file
+   `844c880b2f0eadb6537a6f05cd72ff86`) into that folder — i.e. the file
    must end up at `upgrade/BC7telnet.bin`. The file name must start with
    `BC7` — that's what the stock boot script looks for. Verify the md5
    after copying.
@@ -242,7 +242,16 @@ rtsp://<camera-ip>:554/chn1   # Sub stream, AVC 640×360 + audio
 (With the legacy SD-script method below, stock `mortsp` serves the same
 cameras as `stream0:0` / `stream0:1`.)
 
-## Status dashboard and browser video
+## The camera also syncs its clock by SNTP (in `alertd`: `pool.ntp.org`,
+retries until the network is up, then hourly) — previously it booted to a
+bogus 2021 date. The dashboard battery card shows the MCU boot reason
+(poweron/poweroff/reset/…) parsed from the MCU status event, and the raw
+PIR temperature ADC field (this hardware reports 0 — shown as-is).
+A debug hook in `mcu_heart` accepts `/tmp/setled` (first integer =
+SetBatLed value); on mains power every tested value (0–6) left the LED
+solid blue, i.e. the LED appears to be MCU-driven automatically.
+
+Status dashboard and browser video
 
 `http://<camera-ip>:8080/` — a small web server (`webmon`) that needs no app
 and no cloud:

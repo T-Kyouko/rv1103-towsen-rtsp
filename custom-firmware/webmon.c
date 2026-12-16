@@ -327,7 +327,8 @@ static const char *PAGE =
 "$('barbar').className='bar '+((p!=null&&p<15)?'bad':(p!=null&&p<35)?'warn':'');"
 "rows($('batrows'),{'voltage':b.voltage_mv? (b.voltage_mv/1000).toFixed(3)+' V':'–',"
 "'current':b.current_ma!=null?b.current_ma+' mA':'–','state':b.state_name||'–',"
-"'raw MCU field':(b.raw_field===null?'–':b.raw_field),'rssi':b.rssi!=null?b.rssi+' dBm':'–'});"
+"'raw MCU field':(b.raw_field===null?'–':b.raw_field),'rssi':b.rssi!=null?b.rssi+' dBm':'–',"
+"'boot reason':b.boot_reason||'–','PIR temp ADC':b.pir_temp_adc!=null?b.pir_temp_adc+' (raw; MCU sends 0)':'–'});"
 "rows($('netrows'),d.network);rows($('sysrows'),d.system);"
 "rows($('storows'),d.storage);"
 "rows($('heartrows'),Object.assign({},d.heartbeat,d.ai?{'AI objects':d.ai.count>0&&d.ai.age_s>=0&&d.ai.age_s<15?d.ai.count+' (types '+d.ai.types+') · seen '+Math.round(d.ai.age_s)+'s ago':'none'+(d.ai.age_s>=15?' (last '+Math.round(d.ai.age_s)+'s ago)':'')}:{}));"
@@ -445,6 +446,19 @@ static int json_status(char *o, int max)
         if (kv_get("/tmp/bat.txt", "curr", cu, sizeof(cu)) == 0) curr = atoi(cu);
         if (kv_get("/tmp/bat.txt", "rssi", rs, sizeof(rs)) == 0) rssi = atoi(rs);
         if (kv_get("/tmp/bat.txt", "bat_raw", raw, sizeof(raw)) == 0) rawi = atoi(raw);
+        int temp_adc = -9999, boot_code = -1;
+        const char *boot_name = "?";
+        {
+            char tb[32] = "";
+            if (kv_get("/tmp/bat.txt", "pir_temp_adc", tb, sizeof(tb)) == 0) temp_adc = atoi(tb);
+            tb[0] = 0;
+            if (kv_get("/tmp/bat.txt", "boot", tb, sizeof(tb)) == 0) {
+                boot_code = atoi(tb);
+                boot_name = boot_code == 0x00 ? "poweron" : boot_code == 0x01 ? "poweroff" : boot_code == 0x02 ? "poweron" :
+                            boot_code == 0x06 ? "reset" : boot_code == 0x21 ? "wifi" :
+                            boot_code == 0x81 ? "pir" : boot_code == 0x85 ? "ring" : "?";
+            }
+        }
         /* Voltage-as-percentage estimate: the MCU sends no %, so map the
          * normal 1S Li-ion range linearly: 2.70 V = 0%, 4.20 V = 100%. */
         int pct = -1;
@@ -456,8 +470,9 @@ static int json_status(char *o, int max)
         n += snprintf(o + n, max - n,
             "\"battery\":{\"have_data\":%s,\"percent_est\":%d,\"voltage_mv\":%d,"
             "\"current_ma\":%d,\"state\":%d,\"state_name\":\"%s\",\"rssi\":%d,"
-            "\"raw_field\":%d},",
-            have ? "true" : "false", pct, vbat, curr, state, sname, rssi, rawi);
+            "\"raw_field\":%d,\"pir_temp_adc\":%d,\"boot_code\":%d,\"boot_reason\":\"%s\"},",
+            have ? "true" : "false", pct, vbat, curr, state, sname, rssi, rawi,
+            temp_adc, boot_code, boot_name);
         n = (int)strlen(o);
     }
 

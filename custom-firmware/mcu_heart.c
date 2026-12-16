@@ -42,6 +42,8 @@
 #define NR_sendto    290
 #define NR_recvfrom  291
 #define NR_exit_group 248
+#define NR_settimeofday 13   /* ARM EABI */
+#define NR_unlink      10
 
 #define AF_NETLINK 16
 #define AF_INET    2
@@ -301,6 +303,37 @@ static int bat_state = -1;     /* 1 in use, 2 charging, 3 charged/full */
 static long bat_vbat = 0;      /* millivolts reported by the MCU */
 static long bat_ibat = 0;      /* current reported by the MCU */
 static int bat_rssi = 0;
+static int bat_temp_adc = -9999;  /* pir_temp_adc: i16 @EV22 payload+44, raw ADC */
+static long boot_code = -1;       /* EV21 boot reason (01 poweroff 02 poweron
+                                     06 reset 21 wifi 81 pir 85 ring) */
+static long boot_ring = -1;       /* EV21 ring/button field */
+static int pir_enable = -1;       /* EV21 PIR_Enable byte */
+static long md_time = -1;         /* EV21 MD_TIME field */
+static int led_last_auto = -2;    /* last automatic SetBatLed mode sent */
+
+static int decode_bat_state(int raw)
+{
+    /* stock FUN_00039d50 bitfield logic (bits 0..2) */
+    int b0 = raw & 1, b1 = (raw >> 1) & 1, b2 = (raw >> 2) & 1;
+    if (b1 && b0 && !b2) return 1;
+    if (!b1 && b0) return 2;
+    if (b1 && !b0) return 3;
+    return 1;
+}
+
+static const char *boot_name(long c)
+{
+    switch (c) {
+    case 0x00: return "poweron";
+    case 0x01: return "poweroff";
+    case 0x02: return "poweron";
+    case 0x06: return "reset";
+    case 0x21: return "wifi";
+    case 0x81: return "pir";
+    case 0x85: return "ring";
+    default: return "?";
+    }
+}
 
 static void app_str(char *b, int *n, const char *s)
 {
@@ -322,11 +355,17 @@ static void app_num(char *b, int *n, long v)
  * telnet (or served by anything that can read a file). */
 static void bat_write_file(void)
 {
-    char b[160];
+    char b[320];
     int n = 0;
     long fd;
     if (bat_state < 0) return;
     app_str(b, &n, "state=");   app_num(b, &n, bat_state); b[n++] = '\n';
+    app_str(b, &n, "state_dec="); app_num(b, &n, decode_bat_state(bat_state)); b[n++] = '\n';
+    if (bat_temp_adc != -9999) { app_str(b, &n, "pir_temp_adc="); app_num(b, &n, bat_temp_adc); b[n++] = '\n'; }
+    if (boot_code >= 0) { app_str(b, &n, "boot="); app_num(b, &n, boot_code); b[n++] = '\n'; }
+    if (boot_ring >= 0) { app_str(b, &n, "ring="); app_num(b, &n, boot_ring); b[n++] = '\n'; }
+    if (pir_enable >= 0) { app_str(b, &n, "pir_enable="); app_num(b, &n, pir_enable); b[n++] = '\n'; }
+    if (md_time >= 0) { app_str(b, &n, "md_time="); app_num(b, &n, md_time); b[n++] = '\n'; }
     app_str(b, &n, "vbat_mv="); app_num(b, &n, bat_vbat); b[n++] = '\n';
     app_str(b, &n, "curr=");    app_num(b, &n, bat_ibat); b[n++] = '\n';
     app_str(b, &n, "rssi=");    app_num(b, &n, bat_rssi); b[n++] = '\n';
@@ -536,7 +575,7 @@ static int drain(long ms)
                     if ((got22 % 12) == 1) {
                         int k;
                         out("EV22 raw:");
-                        for (k = 5; k < 40; k++) { out(" "); outhex(in[k]); }
+                        for (k = 5; k < 56; k++) { out(" "); outhex(in[k]); }
                         out("\n");
                     }
                     /* status reply carries the battery and RSSI */
@@ -546,6 +585,36 @@ static int drain(long ms)
                         bat_vbat = (long)(in[14] | (in[15] << 8) | (in[16] << 16) | (in[17] << 24));
                         bat_ibat = (long)(in[18] | (in[19] << 8) | (in[20] << 16) | (in[21] << 24));
                         bat_rssi = (signed char)in[23];
+                        if (nlen >= 67) /* extended payload: pir_temp_adc i16 @P+44 */
+                            bat_temp_adc = (short)(in[49] | (in[50] << 8));
+                        bat_write_file();
+                    }
+                } else if (type == 0x23) {          /* MCU time reply: u32 epoch @P+0 */
+                    if (nlen >= 25) {
+                        unsigned long epoch = in[5] | (in[6] << 8) | (in[7] << 16) | ((unsigned long)in[8] << 24);
+                        if (epoch > 1577836800UL && epoch < 4102444800UL) {
+                            long tv[2];
+                            tv[0] = (long)epoch; tv[1] = 0;
+                            long r = sys3(NR_settimeofday, (long)tv, 0, 0);
+                            out("EV23 time sync epoch="); outnum((long)epoch);
+                            out(" settimeofday ret="); outnum(r); out("\n");
+                        } else {
+                            out("EV23 time implausible epoch="); outnum((long)epoch);
+                            out(" raw:");
+                            { int k; for (k = 5; k < 17; k++) { out(" "); outhex(in[k]); } }
+                            out("\n");
+                        }
+                    }
+                } else if (type == 0x21) {          /* boot status: BOOT u32 @P+4, Ring u32 @P+8, PIR_Enable u8 @P+12, MD_TIME u32 @P+13 */
+                    if (nlen >= 38) {
+                        boot_code = (long)(in[9] | (in[10] << 8) | (in[11] << 16) | (in[12] << 24));
+                        boot_ring = (long)(in[13] | (in[14] << 8) | (in[15] << 16) | (in[16] << 24));
+                        pir_enable = in[17];
+                        md_time = (long)(in[18] | (in[19] << 8) | (in[20] << 16) | (in[21] << 24));
+                        out("EV21 boot="); outnum(boot_code); out(" ("); out(boot_name(boot_code)); out(")");
+                        out(" ring="); outnum(boot_ring);
+                        out(" pir_enable="); outnum(pir_enable);
+                        out(" md_time="); outnum(md_time); out("\n");
                         bat_write_file();
                     }
                 } else if (type == 0x51) {          /* EVENT_NET */
@@ -570,6 +639,7 @@ static int drain(long ms)
     return got22;
 }
 
+static long mcu_rtc_last_set = 0;
 static void summary(void)
 {
     int i;
@@ -804,6 +874,32 @@ void _start(void)
              * a running camera. Every 30s re-read it; if a valid static
              * ip= differs from the current address, reconnect so the
              * override is applied via the normal EV_NET path. */
+            /* Manual LED trigger (empirical/debug + future alert hook):
+             * if /tmp/setled exists, its first integer is sent as
+             * SetBatLed (oslink 0x3d) and the file is removed. */
+            {
+                long lfd = sys3(NR_open, (long)"/tmp/setled", 0, 0);
+                if (lfd >= 0) {
+                    char lb[8];
+                    long lr = sys3(NR_read, lfd, (long)lb, 7);
+                    sys3(NR_close, lfd, 0, 0);
+                    sys3(NR_unlink, (long)"/tmp/setled", 0, 0);
+                    if (lr > 0) {
+                        int v = 0, any = 0, k;
+                        lb[lr] = 0;
+                        for (k = 0; lb[k]; k++) {
+                            if (lb[k] >= '0' && lb[k] <= '9') { v = v * 10 + (lb[k] - '0'); any = 1; }
+                            else if (any) break;
+                        }
+                        if (any) {
+                            unsigned char bc = (unsigned char)v;
+                            send_cmd(0x3d, &bc, 1);
+                            led_last_auto = -2;
+                            out("LED SetBatLed manual="); outnum(v); out("\n");
+                        }
+                    }
+                }
+            }
             if ((i % 30) == 29) {
                 char ss[64], ps[64], cur[16];
                 load_creds(ss, ps);

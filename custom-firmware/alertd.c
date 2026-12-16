@@ -352,6 +352,48 @@ static void dispatch_alert(const char *event, const char *subject, const char *b
     speak_pattern(event);
 }
 
+/* SNTP sync: the SoC has no trusted RTC at boot (MCU EV23 reports its
+ * own uptime until set). Query pool.ntp.org via the resolver in
+ * /tmp/resolv.conf (written from MCU netinfo) and settimeofday. */
+static int sntp_sync(void)
+{
+    struct hostent *he = gethostbyname("pool.ntp.org");
+    if (!he) { fprintf(stderr, "alertd: sntp dns pool.ntp.org failed\n"); return 0; }
+    int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (fd < 0) return 0;
+    struct timeval tv = { 6, 0 };
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    struct sockaddr_in sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sin_family = AF_INET;
+    sa.sin_port = htons(123);
+    memcpy(&sa.sin_addr, he->h_addr_list[0], he->h_length);
+    unsigned char req[48];
+    memset(req, 0, sizeof(req));
+    req[0] = 0x23; /* LI=0 VN=4 Mode=3 (client) */
+    if (sendto(fd, req, sizeof(req), 0, (struct sockaddr *)&sa, sizeof(sa)) < 0) { close(fd); return 0; }
+    unsigned char resp[48];
+    int r = (int)recv(fd, resp, sizeof(resp), 0);
+    close(fd);
+    if (r < 40) { fprintf(stderr, "alertd: sntp no reply\n"); return 0; }
+    unsigned long tx = ((unsigned long)resp[40] << 24) | ((unsigned long)resp[41] << 16) |
+                       ((unsigned long)resp[42] << 8) | resp[43];
+    if (tx < 2208988800UL) return 0;
+    long epoch = (long)(tx - 2208988800UL);
+    if (epoch < 1577836800L || epoch > 4102444799L) return 0;
+    struct timeval now;
+    gettimeofday(&now, NULL);
+    long delta = epoch - (long)now.tv_sec;
+    struct timeval setv = { epoch, 0 };
+    if (settimeofday(&setv, NULL) == 0) {
+        fprintf(stderr, "alertd: sntp synced epoch=%ld (delta %lds)\n", epoch, delta);
+        return 1;
+    }
+    fprintf(stderr, "alertd: sntp settimeofday failed\n");
+    return 0;
+}
+
 static int iot0_has_ip(void)
 {
     int fd = socket(AF_INET, SOCK_DGRAM, 0);
@@ -388,6 +430,7 @@ int main(void)
     signal(SIGPIPE, SIG_IGN);
     double last_batt = 0, last_sd = 0, last_person = 0, last_ping = 0;
     int batt_low_active = 0, sd_absent_done = 0, boot_done = 0;
+    double last_sntp = 0;
     double last_ai_ts_seen = 0;
     int ai_was_fresh = 0;
     double cfg_at = -3600; /* load config on first iteration */
@@ -477,6 +520,9 @@ int main(void)
             dispatch_alert("boot", "Camera online", body);
             boot_done = 1;
         }
+
+        /* clock sync (SNTP at start, then hourly) */
+        if (last_sntp == 0 || now - last_sntp > 3600) { if (sntp_sync()) last_sntp = mono_s(); }
 
         /* heartbeat ping (dead-man's switch on the receiving side) */
         if (CFG_WEBHOOK[0] && CFG_PING > 0 && boot_done && now - last_ping >= CFG_PING) {
