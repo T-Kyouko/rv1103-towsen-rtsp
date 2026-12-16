@@ -221,6 +221,22 @@ static void fmt_ip(char *dst, const unsigned char *p)
     dst[n] = 0;
 }
 
+static char cfg_ip[16], cfg_mask[16], cfg_gw[16], cfg_dns[16]; /* optional static-IP override from wifi.conf */
+static void get_if_ip_str(const char *name, char *out16)
+{
+    char ifr[40];
+    long fd = sys3(NR_socket, AF_INET, SOCK_DGRAM, 0);
+    out16[0] = 0;
+    if (fd < 0) return;
+    memset(ifr, 0, sizeof(ifr));
+    memcpy(ifr, name, slen(name));
+    if (sys3(NR_ioctl, fd, SIOCGIFADDR, (long)ifr) == 0 && *(unsigned *)(ifr + 20) != 0)
+        fmt_ip(out16, (unsigned char *)(ifr + 20));
+    sys3(NR_close, fd, 0, 0);
+}
+static int valid_ip(const char *s);
+static void copy_str(char *dst, const char *src);
+
 static void apply_netinfo(const unsigned char *a, int has_dns2)
 {
     char ip[16], mask[16], gw[16], dns[16], dns2[16], cmd[256];
@@ -235,6 +251,15 @@ static void apply_netinfo(const unsigned char *a, int has_dns2)
 
     fmt_ip(ip, a); fmt_ip(mask, a + 4); fmt_ip(gw, a + 8); fmt_ip(dns, a + 12);
     if (has_dns2) fmt_ip(dns2, a + 16);
+    /* wifi.conf static override: replace DHCP values field by field when
+     * valid dotted quads are configured (ip= is the key that enables it). */
+    if (valid_ip(cfg_ip)) {
+        copy_str(ip, cfg_ip);
+        if (valid_ip(cfg_mask)) copy_str(mask, cfg_mask);
+        if (valid_ip(cfg_gw)) copy_str(gw, cfg_gw);
+        if (valid_ip(cfg_dns)) copy_str(dns, cfg_dns);
+        out("static ip from wifi.conf overriding DHCP\n");
+    }
 
     for (s = pre; *s; s++) *w++ = *s;
     for (s = ip; *s; s++) *w++ = *s;
@@ -347,11 +372,32 @@ static int ci_eq(const char *a, const char *b, int n)
     return 1;
 }
 
+static int valid_ip(const char *s)
+{
+    int parts = 0, val = 0, digits = 0;
+    if (!s[0]) return 0;
+    for (;; s++) {
+        if (*s >= '0' && *s <= '9') { val = val * 10 + (*s - '0'); digits++; if (val > 255) return 0; }
+        else if (*s == '.') { if (!digits) return 0; parts++; val = 0; digits = 0; }
+        else if (*s == 0) break;
+        else return 0;
+    }
+    return parts == 3 && digits > 0;
+}
+
+static void copy_str(char *dst, const char *src)
+{
+    int i = 0;
+    while (src[i] && i < 15) { dst[i] = src[i]; i++; }
+    dst[i] = 0;
+}
+
 static int sd_creds(char *ssid, char *psk)
 {
     long fd = sys3(NR_open, (long)"/tmp/sdcard/wifi.conf", 0, 0);
     char line[160];
     int n = 0, have_s = 0;
+    cfg_ip[0] = cfg_mask[0] = cfg_gw[0] = cfg_dns[0] = 0;
     persist_wanted = 0;
     persist_force = 0;
     if (fd < 0) return 0;
@@ -367,8 +413,13 @@ static int sd_creds(char *ssid, char *psk)
             while (i < end && (line[i] == ' ' || line[i] == '\t')) i++;
             if (i < end && line[i] != '#') {
                 char *val = 0, *dst = 0;
+                int dstmax = 63;
                 if (end - i >= 5 && ci_eq(line + i, "ssid=", 5)) { val = line + i + 5; dst = ssid; }
                 else if (end - i >= 4 && ci_eq(line + i, "psk=", 4)) { val = line + i + 4; dst = psk; }
+                else if (end - i >= 3 && ci_eq(line + i, "ip=", 3)) { val = line + i + 3; dst = cfg_ip; dstmax = 15; }
+                else if (end - i >= 5 && ci_eq(line + i, "mask=", 5)) { val = line + i + 5; dst = cfg_mask; dstmax = 15; }
+                else if (end - i >= 3 && ci_eq(line + i, "gw=", 3)) { val = line + i + 3; dst = cfg_gw; dstmax = 15; }
+                else if (end - i >= 4 && ci_eq(line + i, "dns=", 4)) { val = line + i + 4; dst = cfg_dns; dstmax = 15; }
                 else if (end - i >= 8 && ci_eq(line + i, "persist=", 8)) {
                     /* persist=1 asks us to copy these credentials into the
                      * param partition so the SD card can be removed. */
@@ -384,7 +435,7 @@ static int sd_creds(char *ssid, char *psk)
                 if (val) {
                     int k = 0, j = 0;
                     while (val[k] == ' ' || val[k] == '\t') k++;
-                    while (val[k] && j < 63) dst[j++] = val[k++];
+                    while (val[k] && j < dstmax) dst[j++] = val[k++];
                     dst[j] = 0;
                     if (dst == ssid) have_s = 1;
                 }
@@ -747,6 +798,25 @@ void _start(void)
                 down = 0;
             } else {
                 down = 0;
+            }
+            /* Static-IP supervision: wifi.conf may only become readable
+             * after first connect (late SD mount at boot) or be edited on
+             * a running camera. Every 30s re-read it; if a valid static
+             * ip= differs from the current address, reconnect so the
+             * override is applied via the normal EV_NET path. */
+            if ((i % 30) == 29) {
+                char ss[64], ps[64], cur[16];
+                load_creds(ss, ps);
+                if (valid_ip(cfg_ip)) {
+                    get_if_ip_str("iot0", cur);
+                    int same = 1, k;
+                    for (k = 0; k < 16; k++) if (cur[k] != cfg_ip[k]) { same = 0; break; }
+                    if (!same) {
+                        out("static ip pending ("); out(cur); out(" -> "); out(cfg_ip); out("), reconnecting\n");
+                        got_netinfo = 0;
+                        wifi_connect_now();
+                    }
+                }
             }
             i++;
             if (i % 60 == 0) summary();

@@ -8,3 +8,15 @@ psk=YourPassword
 # flash, so it is opt-in; without this line the card must stay inserted.
 # Use "persist=force" to rewrite even when the partition already matches.
 #persist=1
+
+# --- optional static IP (overrides the DHCP lease the MCU obtains) ---
+# Pick an address your DHCP server will not hand out to anything else,
+# on the same subnet as gw. Applied on connect; if wifi.conf is edited
+# (or the SD card mounts late at boot) the daemon re-applies it within
+# ~30s via a reconnect. Note: ping to the static address gets no reply
+# (the MCU only answers ICMP at its own lease IP); TCP services
+# (telnet 23, RTSP 554, ONVIF 80, dashboard 8080) work normally.
+# ip=192.168.1.50
+# mask=255.255.255.0
+# gw=192.168.1.1
+# dns=192.168.1.1

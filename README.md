@@ -115,7 +115,15 @@ card the boot log reports `src=sdcard`, the MCU returns the lease, and
 address/route/DNS are applied; with the file removed the same boot reports
 `src=mtd5`.
 
-### Freeing the SD card: opt-in persistence to the param partition
+### **Static IP (optional).** Add `ip=`, `mask=`, `gw=` and `dns=` lines to
+`wifi.conf` and `mcu_heart` will use those instead of the addresses the
+MCU obtains via DHCP (see the commented example in `wifi.conf.example`).
+Choose an address your DHCP server won't hand out elsewhere. Changes are
+picked up within ~30 s (a watchdog re-reads the file and reconnects).
+Quirk: pinging the static address gets no reply — the MCU only answers
+ICMP at its own DHCP lease — but telnet/RTSP/ONVIF/dashboard all work.
+
+Freeing the SD card: opt-in persistence to the param partition
 
 If the camera will be mounted somewhere you can't easily reach, you can have
 the SD-card credentials copied into the camera's own param partition
