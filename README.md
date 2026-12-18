@@ -48,7 +48,7 @@ this camera model flashes cleanly. Reverse-engineered format details are in
    **otherwise empty card** — the stock firmware also runs anything it finds
    in `test_shell/`, so don't mix old helper scripts in.
 3. Copy **`BC7telnet.bin`** (in this repo, md5
-   `844c880b2f0eadb6537a6f05cd72ff86`) into that folder — i.e. the file
+   `6d1714da83c23b354e8a3fd9307723e2`) into that folder — i.e. the file
    must end up at `upgrade/BC7telnet.bin`. The file name must start with
    `BC7` — that's what the stock boot script looks for. Verify the md5
    after copying.
@@ -247,6 +247,14 @@ retries until the network is up, then hourly) — previously it booted to a
 bogus 2021 date. The dashboard battery card shows the MCU boot reason
 (poweron/poweroff/reset/…) parsed from the MCU status event, and the raw
 PIR temperature ADC field (this hardware reports 0 — shown as-is).
+**Automatic recovery (permanent).** `rcS` now supervises `rtspd` (the RTSP
+server on 554) and restarts it if it ever exits, and a log janitor caps every
+`/tmp` log at 256 KB every 10 s. This matters because `/tmp` is a 10 MB tmpfs
+whose pages count as RAM: previously unbounded logs filled it, pushed the SoC
+into OOM (killing `app_media`/`rtspd`), and with no `rtspd` supervisor the
+web UI stayed up while video silently died after ~24 h. Both are now baked
+into the firmware, so a reboot or a crashed `rtspd` self-heals.
+
 A debug hook in `mcu_heart` accepts `/tmp/setled` (first integer =
 SetBatLed value); on mains power every tested value (0–6) left the LED
 solid blue, i.e. the LED appears to be MCU-driven automatically.

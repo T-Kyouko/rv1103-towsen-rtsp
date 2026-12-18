@@ -75,6 +75,33 @@ nohup /bin/recorder > /tmp/rec.log 2>&1 &
 # alert.conf on the SD card) + speaker tones. Tones only by default.
 nohup /bin/alertd > /tmp/alert.log 2>&1 &
 
+# rtspd supervisor: rtspd is the RTSP server (port 554) every video client
+# depends on. If it ever exits, the web UI would still work but video would
+# silently stop with nothing else noticing. Restart it if it disappears.
+(
+  while true; do
+    sleep 10
+    ps | grep -q '[r]tspd' || { echo "$(date) rtspd down, restarting" >> /tmp/rtspd_super.log; nohup /bin/rtspd >> /tmp/rtspd.log 2>&1 & }
+  done
+) &
+
+# /tmp log janitor: /tmp is a 10MB tmpfs (RAM) and unbounded logs there both
+# fill it and push the SoC into OOM (this killed app_media/rtspd after ~24h).
+# Cap every log at 256KB every 10s; frequent truncation keeps daemon offsets
+# small so the sparse holes stay RAM-free.
+(
+  while true; do
+    for f in /tmp/heart.log /tmp/rtspd.log /tmp/webmon.log /tmp/app_media.log \
+             /tmp/rec.log /tmp/onvif.log /tmp/alert.log /tmp/app_media_sup.log \
+             /tmp/rtspd_super.log /tmp/sd_ota_check.log /tmp/minota_check.log; do
+      [ -f "$f" ] || continue
+      s=$(wc -c < "$f" 2>/dev/null)
+      [ -n "$s" ] && [ "$s" -gt 262144 ] 2>/dev/null && : > "$f"
+    done
+    sleep 10
+  done
+) &
+
 # SD logger: whenever the SD card is present (automounted at /tmp/sdcard by
 # mdev hotplug), mirror heart.log + dmesg onto it every 10s, plus a boot.log
 # liveness trail - so failures can be diagnosed by pulling the card.
